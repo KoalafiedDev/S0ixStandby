@@ -88,10 +88,17 @@ isolated in `S0ixStandby/S0ixSL3.cpp` (plus Ice Lake `cpu-7e` platform data in `
 Cannon Point / Ice Lake LTR map in `S0ixPci.cpp`):
 
 - **HPET standing-comparator fix (on by default in `v0.10.11`):** directly targets `HPET_XOSC_CLK_REQ`
-  / `XOSC_OFF` (`s0ixnohpetfix=1` disables it).
-- **HDA clock/power gating (`s0ixhdapm=1 s0ixhdapg=0`):** directly targets `AUDIO_PLL_OFF` on `00:1f.3`
-  (`8086:34c8`).
+  / `XOSC_OFF` (`s0ixnohpetfix=1` disables it). Verified on SL3: clears all 4 standing comparators
+  (`timers 0xf`) at boot.
+- **HDA clock/power gating (`s0ixhdapm=1 s0ixhdapg=0`):** targets `00:1f.3` (`8086:34c8`). Live test
+  on SL3 showed `PGCTL` is already `0x00000000`, `CGCTL` bit 23 is read-only (`0x007b09ff -> 0x007b09ff`),
+  and `HDA_PGD0`/`HDA_PGD3` are already power-gated at halt — so this flag is a harmless no-op on Ice Lake-LP.
+- **AC RTC dark-wake block (`s0ixacnortc=1`):** suppresses the 5-minute AC maintenance dark-wake loop at
+  100 % battery.
 - **CNVi Wi-Fi:** `ForbiddenItlwm 0.7.0-beta.3+` / `0.8.0-alpha.1` stops CNVi firmware on sleep (FINDINGS §16).
+- **Live result (2026-12-19, 20 min battery clamshell sleep):** 0 dark wakes, `PC10 = 99 %`, `CC7 = 100 %`,
+  display `DC9`, 1.8 s lid wake (`GPE 0x4d`), battery `7 % -> 6 %`; `SLP_S0` remains `0` with only `SPC`
+  (NVMe root port `RP09`) and `CNVI` listed in `Last SLP_S0 blockers at halt`.
 - **Retained SL3 extensions:** `name=1` boot-arg fallback for `SecureBootModel`, `s0ixsciwake=1` (IOAPIC
   SCI unmask), `s0ixpwrbtn=1` alias (for `-s0ixpwrbtnwake` + `PWRBTN_STS` clear after wake capture),
   `s0ixgpekeep=1`, `s0ixslps0dbg=1`, `s0ixrt=1` (`rpd3` for testing NVMe root port `RP09`), `s0ixwdog=N`,
