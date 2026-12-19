@@ -204,6 +204,13 @@ void S0ixStandby::pciSleep()
 // (ADL, RPL); the index in that list is also the LTR_IGNORE bit.
 
 struct LtrName { const char *name; uint16_t off; };
+static const LtrName kLtrCnp[] = {
+	{"SOUTHPORT_A", 0x1B60}, {"SOUTHPORT_B", 0x1B64}, {"SATA", 0x1B68}, {"GIGABIT_ETHERNET", 0x1B6C},
+	{"XHCI", 0x1B70}, {"Reserved", 0x1B74}, {"ME", 0x1B78}, {"EVA", 0x1B7C}, {"SOUTHPORT_C", 0x1B80},
+	{"HD_AUDIO", 0x1B84}, {"CNV", 0x1B88}, {"LPSS", 0x1B8C}, {"SOUTHPORT_D", 0x1B90},
+	{"SOUTHPORT_E", 0x1B94}, {"CAMERA", 0x1B98}, {"ESPI", 0x1B9C}, {"SCC", 0x1BA0}, {"ISH", 0x1BA4},
+	{"UFSX2", 0x1BA8}, {"EMMC", 0x1BAC}, {"WIGIG", 0x1BFC},
+};
 static const LtrName kLtrTgl[] = {
 	{"SOUTHPORT_A", 0x1B60}, {"SOUTHPORT_B", 0x1B64}, {"SATA", 0x1B68}, {"GIGABIT_ETHERNET", 0x1B6C},
 	{"XHCI", 0x1B70}, {"Reserved", 0x1B74}, {"ME", 0x1B78}, {"EVA", 0x1B7C}, {"SOUTHPORT_C", 0x1B80},
@@ -224,6 +231,7 @@ static const uint32_t kLtrFirst = 0x1B00, kLtrWords = (0x1C10 - 0x1B00) / 4;
 
 static const LtrName *ltrMap(uint32_t model, uint32_t &count)
 {
+	if (model == 0x7D || model == 0x7E) { count = sizeof(kLtrCnp) / sizeof(kLtrCnp[0]); return kLtrCnp; }
 	if (model == 0x8C || model == 0x8D) { count = sizeof(kLtrTgl) / sizeof(kLtrTgl[0]); return kLtrTgl; }
 	if (model == 0x9A || model == 0xBA) { count = sizeof(kLtrAdl) / sizeof(kLtrAdl[0]); return kLtrAdl; }
 	count = 0;

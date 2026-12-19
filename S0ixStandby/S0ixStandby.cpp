@@ -113,6 +113,7 @@ OSDefineMetaClassAndStructors(S0ixStandby, IOService)
 #define DBG(fmt, ...)  do { if (gDebug) s0ixLog(fmt, ##__VA_ARGS__); } while (0)
 
 static bool gDebug = false;
+bool s0ixDebugEnabled() { return gDebug; }
 
 // ---------------------------------------------------------------------------
 // Log ring: IOLog output from third-party kexts doesn't reliably reach dmesg
@@ -421,10 +422,22 @@ static bool cpuIsAMD()
 	return amd || hygon;
 }
 
-static bool bootArg(const char *name)
+// Every "-s0ixfoo" flag is also accepted as "s0ixfoo=1": boot.efi drops the
+// dash form before the kernel sees it when OpenCore's SecureBootModel is set,
+// while key=value arguments get through.
+bool s0ixBootArg(const char *name)
 {
-	int dummy = 0;
-	return PE_parse_boot_argn(name, &dummy, sizeof(dummy));
+	int v = 0;
+	if (PE_parse_boot_argn(name, &v, sizeof(v)))
+		return true;
+	if (name[0] == '-' && PE_parse_boot_argn(name + 1, &v, sizeof(v)))
+		return v != 0;
+	return false;
+}
+
+static inline bool bootArg(const char *name)
+{
+	return s0ixBootArg(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +521,7 @@ bool S0ixStandby::start(IOService *provider)
 	refclkWA = bootArg("-s0ixrefclk");
 	acNoRtc = bootArg("-s0ixacnortc");
 	ecWake = bootArg("-s0ixecwake");
+	sl3ParseBootArgs();
 	uint32_t fn = 0;
 	if (PE_parse_boot_argn("s0ixfn", &fn, sizeof(fn)))
 		fnAllow = fn;
@@ -560,6 +574,7 @@ bool S0ixStandby::start(IOService *provider)
 	                model == 0xBEu || model == 0xB7u || model == 0xBAu || model == 0xBFu);
 	setProperty("CPU model", (unsigned long long)model, 32);
 	setupBlockerReport(model);
+	sl3StartAfterMeter();
 	setProperty("C-state meter", cstateMask != 0);
 	if (cstateMask) {
 		// Package C-state limit: a value below C10 caps how deep the package
@@ -614,6 +629,7 @@ bool S0ixStandby::start(IOService *provider)
 
 	traceSetup();
 	setupWakeInfo();
+	sl3StartAfterWakeInfo();
 
 	if (workLoop) {
 		battTimer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::battTimerFired);
@@ -652,7 +668,7 @@ bool S0ixStandby::start(IOService *provider)
 	setupHaltGpe();
 	setupLidPoll();
 	if (cstateMask || (pmcDump && counterPage) || gatingPtr || pm1EnPort || gpe0StsPort || traceByte ||
-	    (pciDump && ltrPageOk())) {
+	    (pciDump && ltrPageOk()) || sl3NeedQuiesce()) {
 		// Boot-CPU snapshot right around the Deep Idle halt (MSR/MMIO reads only).
 		setProperty("IOPlatformQuiesceAction", (unsigned long long)kActionPriority, 32);
 		setProperty("IOPlatformActiveAction", (unsigned long long)kActionPriority, 32);
@@ -675,6 +691,7 @@ bool S0ixStandby::start(IOService *provider)
 
 void S0ixStandby::stop(IOService *provider)
 {
+	sl3Stop();
 	if (lidTimer) {
 		lidTimer->cancelTimeout();
 		if (workLoop) workLoop->removeEventSource(lidTimer);
@@ -753,6 +770,7 @@ void S0ixStandby::free()
 	OSSafeReleaseNULL(counterMap);
 	hpetReg = nullptr;
 	OSSafeReleaseNULL(hpetMap);
+	sl3Free();
 	OSSafeReleaseNULL(lps0);
 	OSSafeReleaseNULL(ipNames);
 	OSSafeReleaseNULL(ipIgnore);
@@ -2027,11 +2045,11 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 		// Interrupts are disabled in these two: MSR reads only, no locks/logging.
 		if (functionName->isEqualTo("IOPlatformQuiesceAction")) {
 			trace(kTraceQuiesce);
-			if (rtcBlocked) outw(pm1EnPort, (uint16_t)(inw(pm1EnPort) & ~kPm1RtcEn));
-			if (pm1EnPort) {
+			if (sl3InSleep && rtcBlocked) outw(pm1EnPort, (uint16_t)(inw(pm1EnPort) & ~kPm1RtcEn));
+			if (sl3InSleep && pm1EnPort) {
 				pm1EnAtHalt = inw(pm1EnPort);
 				pwrbtnArmed = false;
-				if (pwrbtnWake && !(pm1EnAtHalt & kPm1PwrbtnEn)) {
+				if (pwrbtnWake && lastSleepType == kSleepTypeDeepIdle && !(pm1EnAtHalt & kPm1PwrbtnEn)) {
 					// Clear a stale PWRBTN_STS first (write 1), or the SCI would
 					// wake the CPU at once; restored at the active action.
 					if (pm1StsPort) outw(pm1StsPort, kPm1PwrbtnEn);
@@ -2039,8 +2057,8 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 					pwrbtnArmed = true;
 				}
 			}
-			haltGpeArm();
-			if (ecArm) {
+			if (sl3InSleep) haltGpeArm();
+			if (sl3InSleep && ecArm) {
 				// Last thing before the halt: macOS has set up its wake GPEs.
 				uint16_t p = (uint16_t)(gpe0EnPort + ecGpe / 8);
 				uint8_t m = (uint8_t)(1u << (ecGpe % 8)), v = inb(p);
@@ -2049,6 +2067,7 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 			} else if (gpe0EnPort && ecGpe != 0xFFFFFFFF) {
 				ecEnAtHalt = (inb((uint16_t)(gpe0EnPort + ecGpe / 8)) >> (ecGpe % 8)) & 1;
 			}
+			sl3Quiesce();
 			if (cstateMask) { readHalt(haltAtQuiesce); tscAtQuiesce = rdtsc(); haltValid = false; }
 			if (pmcDump && counterPage) {
 				for (uint32_t i = 0; i < 1024; i++) pmcAtHalt[i] = counterPage[i];
@@ -2085,6 +2104,7 @@ IOReturn S0ixStandby::callPlatformFunction(const OSSymbol *functionName, bool wa
 				wakeInfoValid = true;
 				haltGpeRestore();
 			}
+			sl3Active();
 			if (pmcDump && counterPage && pmcHaltValid) {
 				for (uint32_t i = 0; i < 1024; i++) pmcAtActive[i] = counterPage[i];
 				pmcActiveValid = true;
@@ -2414,7 +2434,7 @@ void S0ixStandby::setupWakeInfo()
 		         fadtFlags, (fadtFlags & (1u << 21)) ? "yes" : "no");
 		setProperty("Power button", pb);
 	}
-	pwrbtnWake = bootArg("-s0ixpwrbtnwake");
+	pwrbtnWake = bootArg("-s0ixpwrbtnwake") || bootArg("-s0ixpwrbtn");
 	ecFilter = bootArg("-s0ixecfilter");
 	if (gpe && gpe + gpeLen <= 0xFFFF && gpeLen >= 2 && !(gpeLen & 1)) {
 		gpe0StsPort = (uint16_t)gpe;
@@ -2699,6 +2719,7 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
 {
 	if (S0ixStandby *self = OSDynamicCast(S0ixStandby, owner)) {
 		self->battCheck();
+		self->sl3BattTick();
 		if (self->gpe0EnPort && self->ecGpe != 0xFFFFFFFF) {
 			bool on = (inb((uint16_t)(self->gpe0EnPort + self->ecGpe / 8)) >> (self->ecGpe % 8)) & 1;
 			self->setProperty("EC GPE now", on ? "enabled" : "DISABLED (EC events not handled)");
@@ -2729,6 +2750,7 @@ void S0ixStandby::battTimerFired(OSObject *owner, IOTimerEventSource *sender)
 
 void S0ixStandby::onSleep()
 {
+	sl3OnSleepStart();
 	lidPollPause();
 	lastSleepType = 0;
 	if (IOPMrootDomain *root = getPMRootDomain())
@@ -2759,6 +2781,7 @@ void S0ixStandby::onSleep()
 	if (lastSleepType == kSleepTypeDeepIdle) ltrIgnoreSleep();
 	if (lastSleepType == kSleepTypeDeepIdle && l12Enabled) l12Apply(); else l12Ran = false;
 	if (pciDump && (pciDumpMask & 1)) pciSleep();
+	sl3OnSleepDevices();
 	if (lastSleepType == kSleepTypeDeepIdle) sataSlumberSleep();
 	if (pciDump && (pciDumpMask & 4)) sataSleep();
 	if (lastSleepType == kSleepTypeDeepIdle) pmeSleep(); else pmeSleepValid = false;
@@ -2804,6 +2827,7 @@ void S0ixStandby::onSleep()
 
 void S0ixStandby::onWake()
 {
+	sl3OnWakeEarly();
 	trace(kTraceWakeStart);
 	ecFilterWake();
 	pmeWake();         // read-only, before any driver clears PME_Status (#9)
@@ -2899,6 +2923,7 @@ void S0ixStandby::onWake()
 	}
 	pendingPublish = true;
 	lidPollResume();
+	sl3OnWakeLate();
 	trace(kTraceWakeEnd);
 
 	// Do not touch the registry from the platform-action context.
@@ -2973,6 +2998,7 @@ void S0ixStandby::publish()
 		setProperty("On AC (last check)", onAC);
 	}
 	publishWakeInfo();
+	sl3Publish();
 	setProperty("Last sleep type", (unsigned long long)snap.sleepType, 32);
 	setProperty("Last DSM entry/exit", snap.sleepType == kSleepTypeDeepIdle && dsmEnabled);
 	setProperty("Last residency ticks", (unsigned long long)ticks, 64);

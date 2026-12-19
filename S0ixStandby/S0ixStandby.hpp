@@ -13,6 +13,7 @@
 #define S0IXSTANDBY_HPP
 
 #include <IOKit/IOService.h>
+#include <kern/thread_call.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -26,6 +27,9 @@ void s0ixLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 // boot-args are read from the boot-args NVRAM variable (/options) instead.
 bool s0ixBootArgString(const char *name, char *out, size_t size);
 extern const char *s0ixBootArgSource;
+// Boot-arg helper: accepts both "-s0ixfoo" and "s0ixfoo=1" (SecureBootModel drops "-s...").
+bool s0ixBootArg(const char *name);
+bool s0ixDebugEnabled();
 // Intel I219 generation for the e1000e S0ix flow (S0ixPci.cpp): 0 none, 1 CNP..TGP, 2 ADP+.
 uint8_t s0ixI219Gen(uint16_t did);
 
@@ -36,6 +40,7 @@ public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 	void free() override;
+	IOReturn setProperties(OSObject *properties) override;
 
 	using IOService::callPlatformFunction;
 
@@ -562,6 +567,82 @@ private:
 	uint8_t battState {0xFF};
 	void battCheck();
 	static void battTimerFired(OSObject *owner, IOTimerEventSource *sender);
+
+	// --- Surface Laptop 3 / Ice Lake extensions (S0ixSL3.cpp) ---
+	bool sl3InSleep {false};
+	// s0ixwdog=N: TSC-deadline self-wake from Deep Idle halt
+	uint32_t sl3WdogSecs {0}, sl3WdogFired {0};
+	uint64_t sl3TscHz {0}, sl3WdogDeadline {0};
+	IOMemoryMap *sl3LapicMap {nullptr};
+	volatile uint32_t *sl3Lapic {nullptr};
+	bool sl3X2Apic {false};
+	uint32_t sl3LvtTimer();
+	void sl3SetupLapic();
+	void sl3SetupWatchdog();
+	// s0ixsciwake=1 & s0ixpwrbtn=1
+	bool sl3SciWake {false}, sl3ClearPwrbtnSts {false}, sl3PwrbtnCleared {false};
+	IOMemoryMap *sl3IoapicMap {nullptr};
+	volatile uint32_t *sl3Ioapic {nullptr};
+	uint32_t sl3SciGsi {0xFFFFFFFFu}, sl3SciPin {0};
+	uint32_t sl3SciRteAtHalt {0}, sl3SciRteAtActive {0}, sl3TprAtHalt {0}, sl3PprAtHalt {0};
+	bool sl3SciUnmasked {false}, sl3SciValid {false};
+	uint32_t sl3SciUnmaskCount {0}, sl3PwrbtnWakes {0};
+	void sl3SetupSci();
+	void sl3PublishSci();
+	// s0ixgpekeep=1: keep LID _PRW GPE enabled while awake
+	bool sl3GpeKeep {false};
+	IOTimerEventSource *sl3GpeKeepTimer {nullptr};
+	uint8_t sl3GpeKeepStale {0};
+	uint32_t sl3GpeKeepCount {0};
+	static void sl3GpeKeepTimerFired(OSObject *owner, IOTimerEventSource *sender);
+	// s0ixwakepanic=N
+	uint32_t sl3WakePanicSecs {0};
+	thread_call_t sl3WakeCheck {nullptr};
+	volatile uint8_t sl3WakeStep {0};
+	volatile bool sl3WakePublished {true};
+	static void sl3WakeCheckFired(thread_call_param_t self, thread_call_param_t);
+	// Ice Lake PMC diagnostics & s0ixslps0dbg=1 (0x10B4..0x10BC latch)
+	enum { kSl3LtrCount = 23, kSl3PfearBytes = 8 };
+	bool sl3PmcDiag {false}, sl3SlpS0Dbg {false};
+	uint32_t sl3LtrAtHalt[kSl3LtrCount] {}, sl3LtrSnap[kSl3LtrCount] {};
+	uint8_t sl3PfearAtHalt[kSl3PfearBytes] {}, sl3PfearSnap[kSl3PfearBytes] {};
+	uint32_t sl3PmCfgAtHalt {0}, sl3PmCfgSnap {0};
+	bool sl3PmcDiagHalt {false}, sl3PmcDiagSnapValid {false};
+	IOMemoryMap *sl3PmcRwMap {nullptr};
+	volatile uint32_t *sl3PmcRw {nullptr};
+	uint32_t sl3DbgAtHalt[3] {}, sl3DbgAfterHalt[3] {}, sl3DbgSnap[3] {}, sl3DbgSnapAfter[3] {};
+	bool sl3DbgHalt {false}, sl3DbgAfter {false}, sl3DbgSnapValid {false}, sl3DbgSnapAfterValid {false};
+	void sl3SetupPmcDiag();
+	void sl3ReadPmcDiag(uint32_t *ltr, uint8_t *pf, uint32_t &pmCfg);
+	void sl3PublishPmcDiag(const char *key, const uint32_t *ltr, const uint8_t *pf, uint32_t pmCfg);
+	void sl3ReadSlpS0Dbg(uint32_t *out);
+	void sl3PublishSlpS0Dbg(const char *key, const uint32_t *d);
+	// Live package C-state / C0 MSR readout (s0ixdbg=1)
+	uint64_t sl3LiveCs[kCStateCount] {}, sl3LiveTsc {0}, sl3LiveC0[3] {};
+	void sl3PublishLiveCStates();
+	// s0ixrt=1 & NVMe root port D3hot (rpd3)
+	bool sl3RtControl {false}, sl3RpD3 {false}, sl3RpD3Applied {false}, sl3NvmeScanned {false};
+	IOPCIDevice *sl3NvmeRp {nullptr}, *sl3NvmeEp {nullptr};
+	uint16_t sl3RpPmCap {0}, sl3RpPmcsrSaved {0};
+	char sl3RpD3Report[160] {};
+	void sl3FindNvmeLink();
+	void sl3RpD3Enter();
+	void sl3RpD3Exit();
+	// Lifecycle / sleep-path hooks called from S0ixStandby.cpp
+	void sl3ParseBootArgs();
+	bool sl3NeedQuiesce() const;
+	void sl3StartAfterMeter();
+	void sl3StartAfterWakeInfo();
+	void sl3Stop();
+	void sl3Free();
+	void sl3BattTick();
+	void sl3OnSleepStart();
+	void sl3OnSleepDevices();
+	void sl3OnWakeEarly();
+	void sl3OnWakeLate();
+	void sl3Quiesce();
+	void sl3Active();
+	void sl3Publish();
 
 	void onSleep();
 	void onWake();
