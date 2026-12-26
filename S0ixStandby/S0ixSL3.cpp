@@ -88,11 +88,19 @@ void S0ixStandby::sl3ParseBootArgs()
 	sl3ClearPwrbtnSts = s0ixBootArg("-s0ixpwrbtn");
 	sl3GpeKeep = s0ixBootArg("-s0ixgpekeep");
 	sl3RtControl = s0ixBootArg("-s0ixrt");
+	sl3RpD3 = s0ixBootArg("-s0ixrpd3");
+	sl3XsqdEnable = s0ixBootArg("-s0ixxsqd");
+	uint32_t mphy = 0;
+	if (PE_parse_boot_argn("s0ixmphy", &mphy, sizeof(mphy)))
+		sl3MphyMask = mphy;
+	uint32_t l12d0 = 0;
+	if (PE_parse_boot_argn("s0ixl12d0", &l12d0, sizeof(l12d0)) && l12d0)
+		sl3L12D0Mode = (uint8_t)(l12d0 > 2u ? 2u : l12d0);
 }
 
 bool S0ixStandby::sl3NeedQuiesce() const
 {
-	return sl3WdogSecs != 0 || sl3Ioapic != nullptr || sl3PmcDiag || sl3SlpS0Dbg;
+	return sl3WdogSecs != 0 || sl3Ioapic != nullptr || sl3PmcDiag || sl3SlpS0Dbg || sl3XsqdEnable;
 }
 
 // --- LAPIC & TSC-deadline watchdog (s0ixwdog=N) ----------------------------
@@ -295,16 +303,23 @@ void S0ixStandby::sl3SetupPmcDiag()
 	sl3PmcDiag = s0ixDebugEnabled() && pageOk;
 	setProperty("PMC diagnostics", sl3PmcDiag ? "on: LTR + power gating (Ice Lake layout), every 60 s and at each Deep Idle halt"
 	                                          : (s0ixDebugEnabled() ? "unavailable (layout known for Ice Lake only)" : "off (s0ixdbg=1 enables it)"));
-	if (pageOk && s0ixBootArg("-s0ixslps0dbg")) {
+	if (pageOk && (s0ixBootArg("-s0ixslps0dbg") || sl3XsqdEnable || sl3MphyMask != 0)) {
 		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(counterAddr & ~0xFFFULL, 0x1000, kIODirectionInOut);
 		if (md) {
 			sl3PmcRwMap = md->map(kIOMapInhibitCache);
 			md->release();
 			if (sl3PmcRwMap) sl3PmcRw = reinterpret_cast<volatile uint32_t *>(sl3PmcRwMap->getVirtualAddress());
 		}
-		sl3SlpS0Dbg = (sl3PmcRw != nullptr);
+		sl3SlpS0Dbg = s0ixBootArg("-s0ixslps0dbg") && (sl3PmcRw != nullptr);
 		setProperty("SLP_S0 debug", sl3SlpS0Dbg ? "on (s0ixslps0dbg): latched every 60 s, at each Deep Idle halt and right after it"
-		                                        : "mapping failed");
+		                                        : (s0ixBootArg("-s0ixslps0dbg") ? "mapping failed" : "off"));
+	}
+	setProperty("XSQD sleep clear", sl3XsqdEnable ? (sl3PmcRw ? "armed (s0ixxsqd=1: clears PWRM+0x1B1C bit 22 at Deep Idle quiesce)" : "unavailable: PMC RW map failed")
+	                                              : "off (boot-arg s0ixxsqd=1)");
+	if (sl3MphyMask) {
+		char mb[128];
+		snprintf(mb, sizeof(mb), sl3PmcRw ? "armed (s0ixmphy=0x%08x on PWRM+0x10D0)" : "unavailable: PMC RW map failed (mask 0x%08x)", sl3MphyMask);
+		setProperty("ModPHY PG request", mb);
 	}
 }
 
@@ -446,29 +461,30 @@ void S0ixStandby::sl3RpD3Enter()
 {
 	sl3RpD3Applied = false;
 	sl3FindNvmeLink();
-	if (!sl3NvmeRp || !sl3NvmeEp) {
-		snprintf(sl3RpD3Report, sizeof(sl3RpD3Report), "no NVMe link found");
+	if (!sl3NvmeRp) {
+		snprintf(sl3RpD3Report, sizeof(sl3RpD3Report), "no NVMe root port found");
 		return;
 	}
 	uint16_t pmR = sl3PciCapOff(sl3NvmeRp, kIOPCIPowerManagementCapability);
-	uint16_t pmE = sl3PciCapOff(sl3NvmeEp, kIOPCIPowerManagementCapability);
-	if (!pmR || !pmE) {
-		snprintf(sl3RpD3Report, sizeof(sl3RpD3Report), "skipped: no PM cap");
+	if (!pmR) {
+		snprintf(sl3RpD3Report, sizeof(sl3RpD3Report), "skipped: no PM cap on root port");
 		return;
 	}
+	// IMPORTANT: Do NOT read sl3NvmeEp (01:00.0) config space here! Any config
+	// TLP to 01:00.0 after macOS puts it in D3hot wakes the link out of PCI-PM L1
+	// and clamps sleep at PC3. Only touch the root port (00:1d.0) on bus 0.
 	uint16_t r = sl3NvmeRp->configRead16(pmR + 4);
-	uint16_t e = sl3NvmeEp->configRead16(pmE + 4);
-	if ((e & 3u) != 3u || (r & 3u) != 0u || !(r & 8u)) {
+	if (r == 0xFFFFu || (r & 3u) != 0u || !(r & 8u)) {
 		snprintf(sl3RpD3Report, sizeof(sl3RpD3Report),
-		         "skipped: rp PMCSR 0x%04x ep PMCSR 0x%04x (need ep D3, rp D0 + NoSoftReset)", r, e);
+		         "skipped: rp PMCSR 0x%04x (need rp D0 + NoSoftReset)", r);
 		return;
 	}
 	sl3RpPmCap = pmR;
 	sl3RpPmcsrSaved = r;
 	sl3NvmeRp->configWrite16(pmR + 4, (uint16_t)((r & ~3u) | 3u));
 	sl3RpD3Applied = true;
-	snprintf(sl3RpD3Report, sizeof(sl3RpD3Report), "applied: rp PMCSR 0x%04x -> 0x%04x (ep 0x%04x)",
-	         r, sl3NvmeRp->configRead16(pmR + 4), e);
+	snprintf(sl3RpD3Report, sizeof(sl3RpD3Report), "applied: rp PMCSR 0x%04x -> 0x%04x (01:00.0 untouched)",
+	         r, sl3NvmeRp->configRead16(pmR + 4));
 }
 
 void S0ixStandby::sl3RpD3Exit()
@@ -477,6 +493,226 @@ void S0ixStandby::sl3RpD3Exit()
 	sl3NvmeRp->configWrite16(sl3RpPmCap + 4, (uint16_t)(sl3RpPmcsrSaved & ~3u));
 	IODelay(10000);   // D3hot -> D0 recovery time
 	sl3RpD3Applied = false;
+}
+
+// --- PWRM+0x1B1C bit 22 (XSQD: XTAL / XOSC Squelch Disable) ---------------
+// In the SL3 DSDT (Method S023), XSQD is only cleared when Display, HDA, CNVi
+// Wi-Fi, and CNVi BT all invoke their Windows ACPI power methods. When XSQD=1,
+// the Ice Lake PMC keeps XOSC running (XOSC_OFF=0). Clear it for Deep Idle and
+// restore on wake.
+static const uint32_t kSl3PmcModPhyReq = 0x10D0u;
+static const uint32_t kSl3PmcModPhyAck = 0x10D4u;
+static const uint32_t kSl3PmcXsqdReg   = 0x1B1Cu;
+static const uint32_t kSl3XsqdBit      = (1u << 22);
+
+void S0ixStandby::sl3XsqdEnter()
+{
+	sl3XsqdCleared = false;
+	if (!sl3XsqdEnable || !sl3PmcRw) return;
+	const uint32_t idx = (kSl3PmcXsqdReg - 0x1000u) / 4u;
+	sl3XsqdBefore = sl3PmcRw[idx];
+	if (sl3XsqdBefore & kSl3XsqdBit) {
+		sl3PmcRw[idx] = sl3XsqdBefore & ~kSl3XsqdBit;
+		sl3XsqdAfter = sl3PmcRw[idx];
+		sl3XsqdCleared = true;
+	} else {
+		sl3XsqdAfter = sl3XsqdBefore;
+	}
+}
+
+void S0ixStandby::sl3XsqdExit()
+{
+	if (!sl3XsqdCleared || !sl3PmcRw) return;
+	const uint32_t idx = (kSl3PmcXsqdReg - 0x1000u) / 4u;
+	sl3PmcRw[idx] = sl3PmcRw[idx] | kSl3XsqdBit;
+	(void)sl3PmcRw[idx];
+	sl3XsqdCleared = false;
+}
+
+void S0ixStandby::sl3MphyEnter()
+{
+	sl3MphyAdded = 0;
+	sl3MphyWaitUs = 0;
+	if (!sl3MphyMask || !sl3PmcRw) return;
+	const uint32_t reqIdx = (kSl3PmcModPhyReq - 0x1000u) / 4u;
+	const uint32_t ackIdx = (kSl3PmcModPhyAck - 0x1000u) / 4u;
+	sl3MphyReqBefore = sl3PmcRw[reqIdx];
+	sl3MphyAdded = sl3MphyMask & ~sl3MphyReqBefore;
+	if (sl3MphyAdded) {
+		sl3PmcRw[reqIdx] = sl3MphyReqBefore | sl3MphyAdded;
+		for (uint32_t us = 0; us < 5000; us += 10) {
+			if ((sl3PmcRw[ackIdx] & sl3MphyAdded) == sl3MphyAdded) break;
+			IODelay(10);
+			sl3MphyWaitUs = us + 10;
+		}
+	}
+	sl3MphyReqAfter = sl3PmcRw[reqIdx];
+	sl3MphyAckAfter = sl3PmcRw[ackIdx];
+}
+
+void S0ixStandby::sl3MphyExit()
+{
+	if (!sl3MphyAdded || !sl3PmcRw) return;
+	const uint32_t reqIdx = (kSl3PmcModPhyReq - 0x1000u) / 4u;
+	const uint32_t ackIdx = (kSl3PmcModPhyAck - 0x1000u) / 4u;
+	sl3PmcRw[reqIdx] = sl3PmcRw[reqIdx] & ~sl3MphyAdded;
+	for (uint32_t us = 0; us < 5000; us += 10) {
+		if ((sl3PmcRw[ackIdx] & sl3MphyAdded) == 0) break;
+		IODelay(10);
+	}
+	sl3MphyAdded = 0;
+}
+
+// --- D0-time NVMe L1.2 + CLKREQ# (s0ixl12d0=1|2) ---------------------------
+// Programs PCIe L1 PM Substates + Clock Power Management (CLKREQ#) on the NVMe
+// root-port link strictly while the endpoint is in D0 (after boot and after
+// wake), NEVER during sleep/D3hot. Touching 01:00.0 config space after macOS
+// puts it in D3hot wakes the link from PCI-PM L1 back to L0 and clamps sleep
+// at PC3; programming L1.2 upfront in D0 avoids all post-D3hot config accesses.
+
+static uint32_t sl3L12TPowerOnUs(uint32_t cap)
+{
+	static const uint32_t kScaleUs[4] = { 2, 10, 100, 0 };
+	return kScaleUs[(cap >> 16) & 3u] * ((cap >> 19) & 0x1Fu);
+}
+
+void S0ixStandby::sl3L12D0TimerFired(OSObject *owner, IOTimerEventSource *)
+{
+	if (S0ixStandby *self = OSDynamicCast(S0ixStandby, owner))
+		self->sl3ApplyNvmeL12D0(self->sl3L12D0Done ? "wake" : "boot");
+}
+
+void S0ixStandby::sl3ApplyNvmeL12D0(const char *when)
+{
+	if (!sl3L12D0Mode || sl3InSleep) return;
+	sl3FindNvmeLink();
+	if (!sl3NvmeRp || !sl3NvmeEp) {
+		setProperty("NVMe D0 L1.2", "no NVMe root-port link found");
+		return;
+	}
+	IOPCIDevice *rp = sl3NvmeRp, *ep = sl3NvmeEp;
+	const uint16_t pmE = sl3PciCapOff(ep, kIOPCIPowerManagementCapability);
+	const uint16_t pcieR = sl3PciCapOff(rp, kIOPCIPCIExpressCapability);
+	const uint16_t pcieE = sl3PciCapOff(ep, kIOPCIPCIExpressCapability);
+	IOByteCount l1ssR = 0, l1ssE = 0;
+	if (!rp->extendedFindPCICapability((UInt32)kIOPCIExpressL1PMSubstatesCapability, &l1ssR)) l1ssR = 0;
+	if (!ep->extendedFindPCICapability((UInt32)kIOPCIExpressL1PMSubstatesCapability, &l1ssE)) l1ssE = 0;
+	if (!pmE || !pcieR || !pcieE || !l1ssR || !l1ssE) {
+		setProperty("NVMe D0 L1.2", "skipped: missing PCIe/PM/L1SS capability");
+		return;
+	}
+
+	// Hard D0 guard: never touch config space unless endpoint is in D0.
+	const uint16_t pmcsr = ep->configRead16(pmE + 4);
+	if (pmcsr == 0xFFFFu || (pmcsr & 3u) != 0u) {
+		sl3L12D0Skips++;
+		char b[96];
+		snprintf(b, sizeof(b), "deferred (%s): endpoint not in D0 (PMCSR 0x%04x, skips %u)", when, pmcsr, sl3L12D0Skips);
+		setProperty("NVMe D0 L1.2", b);
+		return;
+	}
+
+	const uint32_t pc = rp->extendedConfigRead32(l1ssR + 4);
+	const uint32_t dc = ep->extendedConfigRead32(l1ssE + 4);
+	if (!(pc & dc & 0x10u) || !(pc & dc & 0x01u)) {
+		setProperty("NVMe D0 L1.2", "skipped: L1.2 not supported on both ends");
+		return;
+	}
+
+	const uint32_t wantEn = (pc & dc) & (sl3L12D0Mode == 1u ? 0x0Fu : 0x03u);
+	const uint32_t cmrt = ((pc >> 8) & 0xFFu) > ((dc >> 8) & 0xFFu) ? ((pc >> 8) & 0xFFu) : ((dc >> 8) & 0xFFu);
+	const uint32_t tpoCap = sl3L12TPowerOnUs(pc) >= sl3L12TPowerOnUs(dc) ? pc : dc;
+	const uint32_t ctl2 = (((tpoCap >> 19) & 0x1Fu) << 3) | ((tpoCap >> 16) & 3u);
+	const uint64_t ns = (2ULL + 4ULL + cmrt + sl3L12TPowerOnUs(tpoCap)) * 1000ULL;
+	uint32_t scale = 0, val = (uint32_t)ns;
+	static const uint64_t kUnit[6] = { 1, 32, 1024, 32768, 1048576, 33554432 };
+	while (scale < 5u && ns > kUnit[scale] * 0x3FFULL) {
+		scale++;
+		val = (uint32_t)((ns + kUnit[scale] - 1ULL) / kUnit[scale]);
+	}
+	const uint32_t th = (scale << 29) | ((val & 0x3FFu) << 16);
+
+	const bool capClk = (ep->configRead32(pcieE + 0x0C) & (1u << 18)) != 0;
+	const bool multi = (ep->configRead8(0x0E) & 0x80u) != 0;
+	const uint16_t epClk = (capClk && !multi) ? (uint16_t)(1u << 8) : 0u;
+
+	// PCIe spec requires LTR Mechanism Enable (DevCtl2 bit 10) on both ends for L1.2.
+	uint16_t dc2R = rp->configRead16(pcieR + 0x28);
+	uint16_t dc2E = ep->configRead16(pcieE + 0x28);
+	const bool ltrSupR = (rp->configRead32(pcieR + 0x24) & (1u << 11)) != 0;
+	const bool ltrSupE = (ep->configRead32(pcieE + 0x24) & (1u << 11)) != 0;
+	if (ltrSupR && !(dc2R & (1u << 10))) {
+		dc2R |= (uint16_t)(1u << 10);
+		rp->configWrite16(pcieR + 0x28, dc2R);
+	}
+	if (ltrSupE && !(dc2E & (1u << 10))) {
+		dc2E |= (uint16_t)(1u << 10);
+		ep->configWrite16(pcieE + 0x28, dc2E);
+	}
+
+	static const uint32_t kEnMask   = 0x0000000Fu;
+	static const uint32_t kCmrtMask = 0x0000FF00u;
+	static const uint32_t kThMask   = 0xE3FF0000u;
+	static const uint32_t kCtl2Mask = 0x000000FBu;
+
+	const uint16_t lnkR = rp->configRead16(pcieR + 0x10);
+	const uint16_t lnkE = ep->configRead16(pcieE + 0x10);
+	const uint32_t r1 = rp->extendedConfigRead32(l1ssR + 8);
+	const uint32_t d1 = ep->extendedConfigRead32(l1ssE + 8);
+	const uint32_t r2 = rp->extendedConfigRead32(l1ssR + 0x0C);
+	const uint32_t d2 = ep->extendedConfigRead32(l1ssE + 0x0C);
+
+	const bool alreadyOk =
+		((r1 & kEnMask) == wantEn) && ((d1 & kEnMask) == wantEn) &&
+		((r1 & kCmrtMask) == (cmrt << 8)) &&
+		((r1 & kThMask) == th) && ((d1 & kThMask) == th) &&
+		((r2 & kCtl2Mask) == ctl2) && ((d2 & kCtl2Mask) == ctl2) &&
+		(!epClk || (lnkE & epClk));
+
+	if (!alreadyOk) {
+		// PCIe r6.0 5.5.4 / Linux aspm.c order:
+		// 1. ASPM off (endpoint first), enable CLKREQ# on endpoint.
+		ep->configWrite16(pcieE + 0x10, (uint16_t)((lnkE & ~0x0003u) | epClk));
+		rp->configWrite16(pcieR + 0x10, (uint16_t)(lnkR & ~0x0003u));
+		// 2. L1SS enables off while timing fields change (endpoint first).
+		ep->extendedConfigWrite32(l1ssE + 8, d1 & ~kEnMask);
+		rp->extendedConfigWrite32(l1ssR + 8, r1 & ~kEnMask);
+		// 3. T_POWER_ON on both ends.
+		rp->extendedConfigWrite32(l1ssR + 0x0C, (r2 & ~kCtl2Mask) | ctl2);
+		ep->extendedConfigWrite32(l1ssE + 0x0C, (d2 & ~kCtl2Mask) | ctl2);
+		// 4. CMRT (upstream) and LTR_L1.2_THRESHOLD (both), enables still off.
+		const uint32_t np = (r1 & ~(kEnMask | kCmrtMask | kThMask)) | th | (cmrt << 8);
+		const uint32_t nd = (d1 & ~(kEnMask | kThMask)) | th;
+		rp->extendedConfigWrite32(l1ssR + 8, np);
+		ep->extendedConfigWrite32(l1ssE + 8, nd);
+		// 5. Enable L1SS (upstream first).
+		rp->extendedConfigWrite32(l1ssR + 8, np | wantEn);
+		ep->extendedConfigWrite32(l1ssE + 8, nd | wantEn);
+		// 6. Restore ASPM (upstream first), keeping CLKREQ# on endpoint.
+		rp->configWrite16(pcieR + 0x10, lnkR);
+		ep->configWrite16(pcieE + 0x10, (uint16_t)(lnkE | epClk));
+		sl3L12D0Applies++;
+	}
+
+	const uint16_t lnkR2 = rp->configRead16(pcieR + 0x10);
+	const uint16_t lnkE2 = ep->configRead16(pcieE + 0x10);
+	const uint32_t r1b = rp->extendedConfigRead32(l1ssR + 8);
+	const uint32_t d1b = ep->extendedConfigRead32(l1ssE + 8);
+	const uint32_t r2b = rp->extendedConfigRead32(l1ssR + 0x0C);
+	const uint32_t d2b = ep->extendedConfigRead32(l1ssE + 0x0C);
+	dc2R = rp->configRead16(pcieR + 0x28);
+	dc2E = ep->configRead16(pcieE + 0x28);
+
+	sl3L12D0Done = true;
+	char buf[320];
+	snprintf(buf, sizeof(buf),
+	         "%s (%s, mode %u, applies %u): rp lnk=0x%04x ctl1=0x%08x ctl2=0x%02x ltr=%u | ep lnk=0x%04x ctl1=0x%08x ctl2=0x%02x ltr=%u (thresh %llu ns)",
+	         alreadyOk ? "already armed" : "armed", when, sl3L12D0Mode, sl3L12D0Applies,
+	         lnkR2, r1b, r2b & 0xFFu, (dc2R >> 10) & 1u,
+	         lnkE2, d1b, d2b & 0xFFu, (dc2E >> 10) & 1u,
+	         (unsigned long long)ns);
+	setProperty("NVMe D0 L1.2", buf);
+	LOG("NVMe D0 L1.2: %s", buf);
 }
 
 IOReturn S0ixStandby::setProperties(OSObject *properties)
@@ -534,11 +770,30 @@ void S0ixStandby::sl3StartAfterWakeInfo()
 		else snprintf(b, sizeof(b), "off (boot-arg s0ixwakepanic=<seconds>)");
 		setProperty("Wake stall panic", b);
 	}
+
+	if (sl3L12D0Mode && l12Enabled) {
+		sl3L12D0Mode = 0;
+		setProperty("NVMe D0 L1.2", "disabled: conflicts with s0ixl12");
+	} else if (sl3L12D0Mode && workLoop) {
+		sl3L12D0Timer = IOTimerEventSource::timerEventSource(this, &S0ixStandby::sl3L12D0TimerFired);
+		if (sl3L12D0Timer && workLoop->addEventSource(sl3L12D0Timer) != kIOReturnSuccess)
+			OSSafeReleaseNULL(sl3L12D0Timer);
+		if (sl3L12D0Timer) sl3L12D0Timer->setTimeoutMS(15000);
+		setProperty("NVMe D0 L1.2", sl3L12D0Mode == 1u
+		            ? "pending (mode 1: ASPM+PCI-PM L1.2 + CLKREQ# in D0, 15 s after boot)"
+		            : "pending (mode 2: PCI-PM L1.2 + CLKREQ# in D0, 15 s after boot)");
+	} else {
+		setProperty("NVMe D0 L1.2", "off (boot-arg s0ixl12d0=1|2)");
+	}
 }
 
 void S0ixStandby::sl3Stop()
 {
 	if (sl3WakeCheck) thread_call_cancel_wait(sl3WakeCheck);
+	if (sl3L12D0Timer) {
+		sl3L12D0Timer->cancelTimeout();
+		if (workLoop) workLoop->removeEventSource(sl3L12D0Timer);
+	}
 	if (sl3GpeKeepTimer) {
 		sl3GpeKeepTimer->cancelTimeout();
 		if (workLoop) workLoop->removeEventSource(sl3GpeKeepTimer);
@@ -547,6 +802,7 @@ void S0ixStandby::sl3Stop()
 
 void S0ixStandby::sl3Free()
 {
+	OSSafeReleaseNULL(sl3L12D0Timer);
 	OSSafeReleaseNULL(sl3GpeKeepTimer);
 	sl3PmcRw = nullptr;
 	OSSafeReleaseNULL(sl3PmcRwMap);
@@ -565,6 +821,8 @@ void S0ixStandby::sl3Free()
 
 void S0ixStandby::sl3BattTick()
 {
+	if (sl3L12D0Mode && !sl3InSleep && !sl3L12D0Done)
+		sl3ApplyNvmeL12D0("retry");
 	if (s0ixDebugEnabled()) sl3PublishLiveCStates();
 	if (s0ixDebugEnabled() && sl3PmcDiag) {
 		uint32_t ltr[kSl3LtrCount], cfg = 0;
@@ -577,11 +835,21 @@ void S0ixStandby::sl3BattTick()
 		sl3ReadSlpS0Dbg(d);
 		sl3PublishSlpS0Dbg("SLP_S0 debug now", d);
 	}
+	if (counterPage && !sl3InSleep && (sl3PmcDiag || sl3SlpS0Dbg || sl3XsqdEnable)) {
+		uint32_t r10d0 = counterPage[(kSl3PmcModPhyReq - 0x1000u) / 4u];
+		uint32_t r10d4 = counterPage[(kSl3PmcModPhyAck - 0x1000u) / 4u];
+		uint32_t r1b1c = counterPage[(kSl3PmcXsqdReg - 0x1000u) / 4u];
+		char b[160];
+		snprintf(b, sizeof(b), "MODPHY_REQ(0x10D0)=0x%08x ACK(0x10D4)=0x%08x XSQD_REG(0x1B1C)=0x%08x (XSQD=%u)",
+		         r10d0, r10d4, r1b1c, (r1b1c >> 22) & 1u);
+		setProperty("SL3 PMC S0ix regs now", b);
+	}
 }
 
 void S0ixStandby::sl3OnSleepStart()
 {
 	sl3InSleep = true;
+	if (sl3L12D0Timer) sl3L12D0Timer->cancelTimeout();
 	if (sl3WakeCheck) thread_call_cancel(sl3WakeCheck);
 }
 
@@ -589,10 +857,14 @@ void S0ixStandby::sl3OnSleepDevices()
 {
 	if (lastSleepType == kSleepTypeDeepIdle && sl3RpD3)
 		sl3RpD3Enter();
+	if (lastSleepType == kSleepTypeDeepIdle && sl3MphyMask)
+		sl3MphyEnter();
 }
 
 void S0ixStandby::sl3OnWakeEarly()
 {
+	sl3XsqdExit();
+	sl3MphyExit();
 	sl3RpD3Exit();
 	sl3WakeStep = 1;
 	sl3WakePublished = false;
@@ -620,6 +892,11 @@ void S0ixStandby::sl3OnWakeLate()
 		sl3DbgSnapValid = true;
 		sl3DbgSnapAfterValid = sl3DbgAfter;
 		sl3DbgHalt = sl3DbgAfter = false;
+	}
+	if (sl3PmcExtraHalt) {
+		for (uint32_t i = 0; i < 3; i++) sl3PmcExtraSnap[i] = sl3PmcExtraAtHalt[i];
+		sl3PmcExtraSnapValid = true;
+		sl3PmcExtraHalt = false;
 	}
 	sl3InSleep = false;
 	sl3WakeStep = 4;
@@ -656,6 +933,8 @@ void S0ixStandby::sl3Quiesce()
 			sl3SciValid = true;
 		}
 	}
+	if (lastSleepType == kSleepTypeDeepIdle && sl3XsqdEnable)
+		sl3XsqdEnter();
 	if (sl3PmcDiag) {
 		sl3ReadPmcDiag(sl3LtrAtHalt, sl3PfearAtHalt, sl3PmCfgAtHalt);
 		sl3PmcDiagHalt = true;
@@ -664,6 +943,12 @@ void S0ixStandby::sl3Quiesce()
 		sl3ReadSlpS0Dbg(sl3DbgAtHalt);
 		sl3DbgHalt = true;
 		sl3DbgAfter = false;
+	}
+	if (counterPage && (sl3PmcDiag || sl3SlpS0Dbg || sl3XsqdEnable || sl3MphyMask != 0)) {
+		sl3PmcExtraAtHalt[0] = counterPage[(kSl3PmcModPhyReq - 0x1000u) / 4u];
+		sl3PmcExtraAtHalt[1] = counterPage[(kSl3PmcModPhyAck - 0x1000u) / 4u];
+		sl3PmcExtraAtHalt[2] = counterPage[(kSl3PmcXsqdReg - 0x1000u) / 4u];
+		sl3PmcExtraHalt = true;
 	}
 }
 
@@ -675,6 +960,7 @@ void S0ixStandby::sl3Active()
 		sl3ReadSlpS0Dbg(sl3DbgAfterHalt);
 		sl3DbgAfter = true;
 	}
+	sl3XsqdExit();
 	if (sl3WdogDeadline && rdtsc() >= sl3WdogDeadline)
 		sl3WdogFired++;
 	if (sl3Ioapic && (sl3SciUnmasked || sl3SciValid)) {
@@ -712,4 +998,25 @@ void S0ixStandby::sl3Publish()
 		if (sl3DbgSnapAfterValid)
 			sl3PublishSlpS0Dbg("SLP_S0 debug right after last halt", sl3DbgSnapAfter);
 	}
+	if (sl3PmcExtraSnapValid) {
+		sl3PmcExtraSnapValid = false;
+		char b[200];
+		snprintf(b, sizeof(b), "MODPHY_REQ(0x10D0)=0x%08x ACK(0x10D4)=0x%08x XSQD_REG(0x1B1C)=0x%08x (XSQD=%u)",
+		         sl3PmcExtraSnap[0], sl3PmcExtraSnap[1], sl3PmcExtraSnap[2], (sl3PmcExtraSnap[2] >> 22) & 1u);
+		setProperty("SL3 PMC S0ix regs at halt", b);
+	}
+	if (sl3XsqdEnable) {
+		char b[128];
+		snprintf(b, sizeof(b), "0x%08x -> 0x%08x (XSQD %u -> %u)",
+		         sl3XsqdBefore, sl3XsqdAfter, (sl3XsqdBefore >> 22) & 1u, (sl3XsqdAfter >> 22) & 1u);
+		setProperty("XSQD at last sleep", b);
+	}
+	if (sl3MphyMask) {
+		char b[160];
+		snprintf(b, sizeof(b), "mask 0x%08x req 0x%08x -> 0x%08x ack 0x%08x (%u us)",
+		         sl3MphyMask, sl3MphyReqBefore, sl3MphyReqAfter, sl3MphyAckAfter, sl3MphyWaitUs);
+		setProperty("ModPHY PG at last sleep", b);
+	}
+	if (sl3L12D0Mode && sl3L12D0Timer && !sl3InSleep)
+		sl3L12D0Timer->setTimeoutMS(5000);
 }
