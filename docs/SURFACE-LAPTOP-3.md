@@ -87,12 +87,16 @@ flags (`s0ixrpd3=1`, `s0ixxsqd=1`, `s0ixmphy=<hexmask>`, `s0ixslps0dbg=1`) are i
 `S0ixSL3.cpp` for probing, while real overnight battery life is solved cleanly via S4 standby
 hibernation (`pmset -b hibernatemode 3 standby 1` + `HibernationFixup` `hbfx-ahbm=181`).
 
-## v0.10.11 port (`surface-laptop-3-v0.10.11` branch)
+## v0.11.9 port (`surface-laptop-3-v0.11.9` branch)
 
-Rebased cleanly onto upstream `v0.10.11` with SL3-specific wake, power-management, and diagnostic
-extensions isolated in `S0ixStandby/S0ixSL3.cpp` (plus Ice Lake `cpu-7e` platform data in
-`Info.plist` and the Cannon Point / Ice Lake LTR map in `S0ixPci.cpp`):
+Rebased cleanly onto upstream `v0.11.9` with SL3-specific wake, power-management, and diagnostic
+extensions isolated in `S0ixStandby/S0ixSL3.cpp` (plus the Cannon Point / Ice Lake LTR map in
+`S0ixPci.cpp`; Ice Lake-LP 9-byte `cpu-7e` platform data is now provided by upstream `Info.plist`):
 
+- **Upstream `v0.10.12–v0.11.9` additions picked up:** 9-byte Ice Lake `cpu-7e` blocker map,
+  `Last LPM substates` clear on S4 hibernation resume, bus-0-only `-s0ixpcidump` at sleep,
+  always-on `PME status at wake`, `s0ixhaltgpe` / `s0ixlidpoll` lid helpers, and updated companion
+  app (History, Tests, Help panes).
 - **Retained SL3 extensions:** `name=1` boot-arg fallback for `SecureBootModel`, `s0ixsciwake=1`
   (IOAPIC SCI unmask), `s0ixpwrbtn=1` alias (`-s0ixpwrbtnwake` + `PWRBTN_STS` clear),
   `s0ixgpekeep=1`, `s0ixl12d0=1|2` (D0-time NVMe L1.2 + `CLKREQ#` + LTR), `s0ixslps0dbg=1`,

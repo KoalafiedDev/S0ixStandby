@@ -1,7 +1,7 @@
 //
 //  S0ixSL3.cpp
 //  S0ixStandby — Surface Laptop 3 (Intel Ice Lake) wake-source, PMC/SLP_S0
-//  debug, and runtime experiment extensions on top of upstream v0.10.11.
+//  debug, and runtime experiment extensions on top of upstream v0.11.9.
 //
 //  Kept in a dedicated translation unit so upstream S0ixStandby updates rebase
 //  with minimal touchpoints in S0ixStandby.cpp / S0ixStandby.hpp.
