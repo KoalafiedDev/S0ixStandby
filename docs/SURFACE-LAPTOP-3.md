@@ -2,14 +2,17 @@
 
 Tested on a Surface Laptop 3 15" (i7-1065G7, Iris Plus G7 8086:8a52) with OpenCore and the
 [Surface-Laptop-3-OpenCore](https://github.com/jlempen/Surface-Laptop-3-OpenCore) guide setup,
-macOS 26. ACPI S3 does not work on this machine (lid close cold-boots), Deep Idle does.
+macOS 26. ACPI S3 does not work on this machine (lid close cold-boots); Deep Idle + S4 standby
+hibernation does.
 
 ## Result
 
-- Lid close sleeps, lid open and the power button wake from Deep Idle; the panel is back within
-  a second (with the DDI B fix below).
-- During the Deep Idle halt the CPU package reaches PC10 (99–100 %).
-- SLP_S0 (platform S0ix) is not reached yet; see "Open issues".
+- Lid close enters Deep Idle; lid open and the power button wake within a second (with `SL3DisplayFix`).
+- During the Deep Idle halt the CPU package reaches PC10 (99-100 %) and display reaches DC9.
+- On battery, macOS transitions from Deep Idle to S4 standby hibernation (`hibernatemode 3`,
+  `standby 1`, `HibernationFixup` `hbfx-ahbm=181`) after 1.5 h (< 50 % battery) / 3 h (>= 50 %),
+  reducing overnight battery drain to near zero.
+- `SLP_S0` (platform S0ix) itself remains 0; see "Open issues".
 
 ## What is needed
 
@@ -18,13 +21,14 @@ ACPI (in `acpi/` and `acpi/surface-laptop-3/`):
 | Table | Why |
 |---|---|
 | `SSDT-DEEPIDLE` | macOS Deep Idle sleep (all platforms) |
-| `SSDT-PEPD-DARWIN` + OpenCore patch `PEPD _STA → XSTA` | the firmware hides PEPD (INT33A1) from macOS |
+| `SSDT-PEPD-DARWIN` + OpenCore patch `PEPD _STA -> XSTA` | the firmware hides PEPD (INT33A1) from macOS |
 | `SSDT-LID-PRW` | gives `LID0` a `_PRW` (GPE 0x4D), so macOS arms the lid for wake |
 
 Boot arguments:
 
 ```
 s0ixecgpe=0x4D s0ixecwake=1 s0ixsciwake=1 s0ixpwrbtn=1 s0ixgpekeep=1
+s0ixhdapm=1 s0ixhdapg=0 s0ixacnortc=1 s0ixd3=1 s0ixwifipm=1 s0ixl12d0=1
 ```
 
 - `s0ixsciwake=1`: macOS masks the SCI (IRQ 9) in the IOAPIC for Deep Idle, so no ACPI event can
@@ -34,73 +38,65 @@ s0ixecgpe=0x4D s0ixecwake=1 s0ixsciwake=1 s0ixpwrbtn=1 s0ixgpekeep=1
 - `s0ixecgpe=0x4D s0ixecwake=1`: the lid GPE; armed for the halt.
 - `s0ixgpekeep=1`: ACPICA does not runtime-enable a GPE that a `_PRW` refers to, so with
   `SSDT-LID-PRW` lid-close events would be ignored while awake. The kext keeps GPE 0x4D enabled.
-- With OpenCore `SecureBootModel` set, boot.efi drops `-s…` style arguments; every flag of this kext
-  is therefore also accepted as `name=1`.
+- `s0ixacnortc=1`: blocks RTC maintenance dark wakes while on AC (stops the 5-minute AC wake loop
+  at 100 % battery).
+- `s0ixd3=1`: puts driverless PCI endpoints into D3hot (`00:04.0 8086:8a03` Intel DPTF on SL3).
+- `s0ixwifipm=1`: enables PCI PM D3 for CNVi Wi-Fi (`00:14.3 8086:34f0`) during sleep. (Earlier
+  tests regressed to PC3 before `ForbiddenItlwm 0.8.0-alpha.1` and `pci-aspm-default` L1; verified
+  clean at PC10 now.)
+- `s0ixl12d0=1`: programs PCIe L1.2 PM Substates + Clock Power Management (`CLKREQ#`) + LTR on the
+  NVMe root port (`00:1d.0`) and endpoint (`01:00.0`) strictly while the endpoint is in D0 (15 s
+  after boot and 5 s after wake, never during sleep/D3hot). Touching `01:00.0` config space after
+  macOS puts it in D3hot wakes the link back to L0 and clamps sleep at PC3; doing it in D0 avoids
+  post-D3hot config TLPs completely. Conflicts with upstream `s0ixl12` (disabled if both are set).
+- With OpenCore `SecureBootModel` set, `boot.efi` drops `-s...` style arguments; every flag of this
+  kext is therefore also accepted as `name=1`.
 
 ## Things found outside this kext
 
-- **No package C-states at all (battery drain), awake and asleep:** with SMBIOS MacBookPro16,1
+- **No package C-states at all (battery drain), awake and asleep:** with SMBIOS `MacBookPro16,1`
   (a Coffee Lake model) AGPM programs the Coffee Lake IGPU profile into the Ice Lake GT
-  (`RC6_WAKE_RATE_LIMIT` 0x50); the GT never enters RC6, so the package stays in PC0.
-  Fix: a codeless AGPM injector that gives the board ID the IGPU dictionary of an Ice Lake Mac
-  (MacBookPro16,2), or use an Ice Lake SMBIOS. Afterwards Deep Idle reaches PC10.
-- **Touchscreen with the lid closed:** the IPTS touchscreen reports phantom taps when the lid presses
-  the glass, which wakes macOS from DarkWake again and again and keeps the ME (which carries IPTS)
-  awake. The touch driver should ignore input while the lid is closed.
-- **Battery / AC events after a wake:** the Surface aggregator stops sending battery events after a
-  Deep Idle wake although BigSurface re-registers them 50 ms after wake; re-registering a few
-  seconds later fixes it (small helper kext, tied to the BigSurface build in use).
-- **10 s black screen at boot and at every wake:** DDI B is not wired on the SL3 (the VBT lists only
-  eDP on DDI A and DP++ type-C on DDI C and DDI E), but its hot-plug pin (GPP_A18, locked by the
-  firmware) reads high, so SDEISR always reports a sink on DDI B. `AppleIntelPort::probePortState()`
-  then runs `setDPPowerState()` on DDI B at boot and at every wake: DPCD 0x600 over an AUX channel
-  nothing answers, up to 500 tries or 10 s ("Failed to set DP power state in 10s"), before the
-  panel is lit. A rare wake panic ("AUX power well hardware state update failed") came from the
-  same port. Fix: a small Lilu plugin that wraps `AppleIntelPortHAL::probeHPDState()` (vtable slot
-  0x190) and reports HPD low for port index 1 only; the type-C ports are untouched. Boot and wake
-  then light the panel within a second. Do not turn that connector into a dummy entry with the
-  pre-ICL 12-byte `framebuffer-con1-alldata` format: ICL connector entries are 24 bytes, and the
-  malformed patch made AppleIntelICLGraphics panic at boot ("Unsupported ICL Sku").
-- **Intermittent black-screen boot (~1 in 4 cold boots):** the internal panel sometimes stays black
-  after the framebuffer driver takes over the EFI boot display — a pipe-A FIFO underrun storm that
-  begins at the first mode set and does not clear on its own. This is the known Ice Lake Display Data
-  Buffer problem (WhateverGreen FAQ: "Display Pipe Underrun occurred on pipe(s) A" / "Internal cached
-  DBuf values are not set. Failed to distribute DBufs"). `enable-dbuf-early-optimizer` with its default
-  `dbuf-optimizer-delay` of 1 s is not enough on this panel. Setting `dbuf-optimizer-delay = <00000000>`
-  (0 s) — so Apple's DBUF optimizer runs the moment the mode set completes instead of one second later —
-  removed it: 0 black screens in ~20 cold boots, previously about 1 in 4. Verify at runtime with
-  `DBUFOptimizeTime` = 0 in the framebuffer controller's `FeatureControl`. (WhateverGreen warns that a
-  delay of 0 can cause flicker on some panels; none was seen here.)
-- `s0ixwifipm` (Wi-Fi function to D3 for sleep) made the halt worse (PC3 instead of PC10) here.
+  (`RC6_WAKE_RATE_LIMIT` `0x50`); the GT never enters RC6, so the package stays in PC0.
+  Fix: a codeless AGPM injector (`AGPMInjectorSL3`) that gives the board ID the IGPU dictionary of
+  an Ice Lake Mac (`MacBookPro16,2`), or use an Ice Lake SMBIOS. Afterwards Deep Idle reaches PC10.
+- **Touchscreen with the lid closed:** the IPTS touchscreen reports phantom taps when the lid
+  presses the glass, which wakes macOS from DarkWake again and again and keeps the ME awake. Fixed
+  in `BigSurfaceHIDDriver` by dropping frames while `AppleClamshellState` is closed.
+- **Built-in keyboard/touchpad dead after S4 hibernation resume:** SAM drops host event
+  registrations across S4 power-off, so `BigSurfaceSLB3` must re-enable all registered SAM event
+  handlers when waking from hibernation (`IOPMSystemSleepType` 3-6 or `IOHibernateState == 2`).
+- **10 s black screen at boot/wake & intermittent black boots:** solved by `SL3DisplayFix` (DDI B
+  HPD mask, plus `displaypolicyd`/AGDP, DBUF Slice 2 guard, and Ice Lake HDMI/DP audio) and
+  `dbuf-optimizer-delay = <00000000>`.
+- **PCIe ASPM L1 on NVMe & CNVi Wi-Fi:** setting `pci-aspm-default = <02000000>` in OpenCore
+  `DeviceProperties` on `PciRoot(0x0)/Pci(0x1D,0x0)` (RP09), `.../Pci(0x0,0x0)` (NVMe), and
+  `PciRoot(0x0)/Pci(0x14,0x3)` (AX201) enables L1 ASPM alongside `s0ixl12d0=1` and `s0ixwifipm=1`.
 
 ## Open issues (SLP_S0)
 
-`s0ixdbg=1 s0ixslps0dbg=1` (on `0.5.4`) showed the latched SLP_S0 debug status at each halt. Remaining
-blockers recorded on `0.5.4`: `XOSC_OFF` (with `HPET_XOSC_CLK_REQ` set, although the HPET counter is
-off), `PCIE_LOW_POWER` / `MPHY_CORE_GATED` (PCIe group C, the NVMe root port; L1.2 is already enabled
-on both ends, but the root port stays in D0 during sleep), `AUDIO_PLL_OFF`, and the CNVi Wi-Fi block
-not being power gated.
+With `v0.10.11` (SL3 port), the HPET standing-comparator fix (default on) clears all 4 standing
+comparators (`timers 0xf`) and `HDA_PGD0`/`HDA_PGD3` gate cleanly at halt (`PGCTL` is already 0,
+`CGCTL` bit 23 is read-only on Ice Lake-LP `8086:34c8`). `s0ixl12d0=1` arms NVMe L1.2 + `CLKREQ#` +
+LTR cleanly in D0 (`ctl1=0x4058280f`/`0x4058000f`, `thresh 90000 ns`), `s0ixwifipm=1` enables Wi-Fi
+D3 for sleep, and `s0ixd3=1` puts DPTF `00:04.0` in D3hot.
+
+Even with those active, `SLP_S0` remains `0` on macOS: `Last SLP_S0 blockers at halt` still shows
+`SPC` (NVMe root port `RP09`) and `CNVI`, and DSDT `Method S023` leaves PMC `XSQD` (`PWRM+0x1B1C`
+bit 22) set unless Windows ACPI power methods run across Display, HDA, Wi-Fi, and BT. Diagnostic
+flags (`s0ixrpd3=1`, `s0ixxsqd=1`, `s0ixmphy=<hexmask>`, `s0ixslps0dbg=1`) are included in
+`S0ixSL3.cpp` for probing, while real overnight battery life is solved cleanly via S4 standby
+hibernation (`pmset -b hibernatemode 3 standby 1` + `HibernationFixup` `hbfx-ahbm=181`).
 
 ## v0.10.11 port (`surface-laptop-3-v0.10.11` branch)
 
-Rebased cleanly onto upstream `v0.10.11` with SL3-specific wake, diagnostics and runtime experiments
-isolated in `S0ixStandby/S0ixSL3.cpp` (plus Ice Lake `cpu-7e` platform data in `Info.plist` and the
-Cannon Point / Ice Lake LTR map in `S0ixPci.cpp`):
+Rebased cleanly onto upstream `v0.10.11` with SL3-specific wake, power-management, and diagnostic
+extensions isolated in `S0ixStandby/S0ixSL3.cpp` (plus Ice Lake `cpu-7e` platform data in
+`Info.plist` and the Cannon Point / Ice Lake LTR map in `S0ixPci.cpp`):
 
-- **HPET standing-comparator fix (on by default in `v0.10.11`):** directly targets `HPET_XOSC_CLK_REQ`
-  / `XOSC_OFF` (`s0ixnohpetfix=1` disables it). Verified on SL3: clears all 4 standing comparators
-  (`timers 0xf`) at boot.
-- **HDA clock/power gating (`s0ixhdapm=1 s0ixhdapg=0`):** targets `00:1f.3` (`8086:34c8`). Live test
-  on SL3 showed `PGCTL` is already `0x00000000`, `CGCTL` bit 23 is read-only (`0x007b09ff -> 0x007b09ff`),
-  and `HDA_PGD0`/`HDA_PGD3` are already power-gated at halt — so this flag is a harmless no-op on Ice Lake-LP.
-- **AC RTC dark-wake block (`s0ixacnortc=1`):** suppresses the 5-minute AC maintenance dark-wake loop at
-  100 % battery.
-- **CNVi Wi-Fi:** `ForbiddenItlwm 0.7.0-beta.3+` / `0.8.0-alpha.1` stops CNVi firmware on sleep (FINDINGS §16).
-- **Live result (2026-12-19, 20 min battery clamshell sleep):** 0 dark wakes, `PC10 = 99 %`, `CC7 = 100 %`,
-  display `DC9`, 1.8 s lid wake (`GPE 0x4d`), battery `7 % -> 6 %`; `SLP_S0` remains `0` with only `SPC`
-  (NVMe root port `RP09`) and `CNVI` listed in `Last SLP_S0 blockers at halt`.
-- **Retained SL3 extensions:** `name=1` boot-arg fallback for `SecureBootModel`, `s0ixsciwake=1` (IOAPIC
-  SCI unmask), `s0ixpwrbtn=1` alias (for `-s0ixpwrbtnwake` + `PWRBTN_STS` clear after wake capture),
-  `s0ixgpekeep=1`, `s0ixslps0dbg=1`, `s0ixrt=1` (`rpd3` for testing NVMe root port `RP09`), `s0ixwdog=N`,
-  and `s0ixwakepanic=N`.
+- **Retained SL3 extensions:** `name=1` boot-arg fallback for `SecureBootModel`, `s0ixsciwake=1`
+  (IOAPIC SCI unmask), `s0ixpwrbtn=1` alias (`-s0ixpwrbtnwake` + `PWRBTN_STS` clear),
+  `s0ixgpekeep=1`, `s0ixl12d0=1|2` (D0-time NVMe L1.2 + `CLKREQ#` + LTR), `s0ixslps0dbg=1`,
+  `s0ixrt=1` / `s0ixrpd3=1` (NVMe root port `RP09` D3hot without touching `01:00.0`), `s0ixxsqd=1`
+  (PMC `PWRM+0x1B1C` bit 22 test), `s0ixmphy=<hexmask>` (`PWRM+0x10D0` ModPHY PG test),
+  `s0ixwdog=N`, and `s0ixwakepanic=N`.
 - **Avoid `-s0ixlpssd3` on SL3** without excluding `00:1e.0` (`UA00` Surface Serial Hub / `BigSurface`).

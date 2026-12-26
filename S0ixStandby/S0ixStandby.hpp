@@ -568,7 +568,7 @@ private:
 	// Live package C-state / C0 MSR readout (s0ixdbg=1)
 	uint64_t sl3LiveCs[kCStateCount] {}, sl3LiveTsc {0}, sl3LiveC0[3] {};
 	void sl3PublishLiveCStates();
-	// s0ixrt=1 & NVMe root port D3hot (rpd3)
+	// s0ixrt=1 / s0ixrpd3=1 & NVMe root port D3hot (rpd3)
 	bool sl3RtControl {false}, sl3RpD3 {false}, sl3RpD3Applied {false}, sl3NvmeScanned {false};
 	IOPCIDevice *sl3NvmeRp {nullptr}, *sl3NvmeEp {nullptr};
 	uint16_t sl3RpPmCap {0}, sl3RpPmcsrSaved {0};
@@ -576,6 +576,25 @@ private:
 	void sl3FindNvmeLink();
 	void sl3RpD3Enter();
 	void sl3RpD3Exit();
+	// s0ixxsqd=1: clear PWRM+0x1B1C bit 22 (XSQD, XTAL squelch disable) during Deep Idle
+	bool sl3XsqdEnable {false}, sl3XsqdCleared {false};
+	uint32_t sl3XsqdBefore {0}, sl3XsqdAfter {0};
+	uint32_t sl3PmcExtraAtHalt[3] {}, sl3PmcExtraSnap[3] {};
+	bool sl3PmcExtraHalt {false}, sl3PmcExtraSnapValid {false};
+	void sl3XsqdEnter();
+	void sl3XsqdExit();
+	// s0ixmphy=<hexmask>: optional PWRM+0x10D0 MODPHY_PM_REQ bits (e.g. 0x4000=RXHC, 0x0100=RPC0)
+	uint32_t sl3MphyMask {0}, sl3MphyAdded {0};
+	uint32_t sl3MphyReqBefore {0}, sl3MphyReqAfter {0}, sl3MphyAckAfter {0}, sl3MphyWaitUs {0};
+	void sl3MphyEnter();
+	void sl3MphyExit();
+	// s0ixl12d0=1|2: program NVMe L1.2 + CLKREQ# while in D0 (never post-D3hot)
+	uint8_t sl3L12D0Mode {0};
+	bool sl3L12D0Done {false};
+	uint32_t sl3L12D0Applies {0}, sl3L12D0Skips {0};
+	IOTimerEventSource *sl3L12D0Timer {nullptr};
+	static void sl3L12D0TimerFired(OSObject *owner, IOTimerEventSource *sender);
+	void sl3ApplyNvmeL12D0(const char *when);
 	// Lifecycle / sleep-path hooks called from S0ixStandby.cpp
 	void sl3ParseBootArgs();
 	bool sl3NeedQuiesce() const;
