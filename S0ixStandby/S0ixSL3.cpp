@@ -10,7 +10,12 @@
 //  OpenCore with SecureBootModel drops "-s..." arguments in boot.efi):
 //    s0ixsciwake=1    unmask the ACPI SCI in the IOAPIC for the Deep Idle halt
 //    s0ixpwrbtn=1     alias for -s0ixpwrbtnwake; also clears PWRBTN_STS at wake
-//                     after recording it (control-method power button machines)
+//                     after recording it and publishes Wake Type = "User"
+//                     (disable User wake promotion with s0ixpwrbtnuser=0)
+//    s0ixsamwake=1|2  arm SAM wake GPIO 0xAA (GPP_F10, GPI0 IRQ 14) during Deep
+//                     Idle when lid is open so built-in keyboard/touchpad wake
+//                     the laptop (1 = let buffered HID promote DarkWake->FullWake;
+//                     2 = also publish Wake Type = "User" directly)
 //    s0ixgpekeep=1    keep s0ixecgpe enabled while awake (250 ms timer; needed
 //                     when an SSDT gives LID0 a _PRW on that GPE)
 //    s0ixslps0dbg=1   latch & decode Ice Lake slp_s0_debug_status (0x10B4..BC)
@@ -26,6 +31,7 @@
 #include "S0ixStandby.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/acpi/IOACPIPlatformExpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/OSByteOrder.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
@@ -86,6 +92,16 @@ void S0ixStandby::sl3ParseBootArgs()
 {
 	sl3SciWake = s0ixBootArg("-s0ixsciwake");
 	sl3ClearPwrbtnSts = s0ixBootArg("-s0ixpwrbtn");
+	{
+		uint32_t v = 1;
+		if (PE_parse_boot_argn("s0ixpwrbtnuser", &v, sizeof(v)))
+			sl3PwrbtnUserWake = (v != 0);
+	}
+	{
+		uint32_t v = 0;
+		if (PE_parse_boot_argn("s0ixsamwake", &v, sizeof(v)) && v)
+			sl3SamWakeMode = (uint8_t)(v > 2u ? 2u : v);
+	}
 	sl3GpeKeep = s0ixBootArg("-s0ixgpekeep");
 	sl3RtControl = s0ixBootArg("-s0ixrt");
 	sl3RpD3 = s0ixBootArg("-s0ixrpd3");
@@ -100,7 +116,7 @@ void S0ixStandby::sl3ParseBootArgs()
 
 bool S0ixStandby::sl3NeedQuiesce() const
 {
-	return sl3WdogSecs != 0 || sl3Ioapic != nullptr || sl3PmcDiag || sl3SlpS0Dbg || sl3XsqdEnable;
+	return sl3WdogSecs != 0 || sl3Ioapic != nullptr || sl3GpioCom1 != nullptr || sl3PmcDiag || sl3SlpS0Dbg || sl3XsqdEnable;
 }
 
 // --- LAPIC & TSC-deadline watchdog (s0ixwdog=N) ----------------------------
@@ -205,15 +221,283 @@ void S0ixStandby::sl3SetupSci()
 	}
 	if (!sl3Ioapic) { setProperty("SCI", "unavailable: IOAPIC not mappable"); return; }
 
+	sl3IoapicBase = io[best].base;
+	{
+		uint32_t sel = sl3Ioapic[0];
+		sl3IoapicMaxEntry = (ioapicRead(sl3Ioapic, 0x01u) >> 16) & 0xFFu;
+		sl3Ioapic[0] = sel;
+	}
 	sl3SciGsi = gsi;
 	sl3SciPin = gsi - io[best].base;
 	char buf[192];
-	snprintf(buf, sizeof(buf), "IRQ %u = GSI %u, IOAPIC 0x%llx pin %u; read at each Deep Idle halt%s%s",
-	         irq, gsi, (unsigned long long)io[best].addr, sl3SciPin,
+	snprintf(buf, sizeof(buf), "IRQ %u = GSI %u, IOAPIC 0x%llx pin %u (max %u); read at each Deep Idle halt%s%s",
+	         irq, gsi, (unsigned long long)io[best].addr, sl3SciPin, sl3IoapicMaxEntry,
 	         sl3SciWake ? "; unmasked for the halt (s0ixsciwake)" : "",
 	         pwrbtnWake ? (sl3ClearPwrbtnSts ? "; PWRBTN_EN armed for the halt (s0ixpwrbtn)" : "; PWRBTN_EN armed for the halt (-s0ixpwrbtnwake)") : "");
 	setProperty("SCI", buf);
 	LOG("SCI %s", buf);
+}
+
+// --- SAM GPIO wake (0xAA = GPP_F10) & Power button pad diag (0x23 = GPP_B3) ---
+// Ice Lake-LP (INT3455) register offsets (verified against Linux pinctrl-icelake.c):
+//   Community 0 (bar 0): pin_base 0;   GPP_B = reg_num 1, base 8, padown_num 1 -> GPP_B3  = padno 11, bit 3
+//   Community 1 (bar 1): pin_base 59;  GPP_F = reg_num 2, base 104, padown_num 6 -> GPP_F10 = padno 55, bit 10
+static const uint32_t kIclRevId       = 0x000u;
+static const uint32_t kIclPadBar      = 0x00Cu;
+static const uint32_t kIclPadOwnBase  = 0x020u;
+static const uint32_t kIclLockBase    = 0x080u;
+static const uint32_t kIclHostOwnBase = 0x0B0u;
+static const uint32_t kIclGpiIsBase   = 0x100u;
+static const uint32_t kIclGpiIeBase   = 0x110u;
+
+static const uint32_t kSamPadNo       = 55u;   // hw_pin 114 - pin_base 59
+static const uint32_t kSamRegNum      = 2u;    // GPP_F
+static const uint32_t kSamBit         = 10u;   // GPP_F10
+static const uint32_t kSamPadOwnOff   = kIclPadOwnBase + (6u + (kSamBit / 8u)) * 4u; // 0x03C
+static const uint32_t kSamPadOwnShift = (kSamBit % 8u) * 4u;                         // 8
+static const uint32_t kSamLockOff     = kIclLockBase + kSamRegNum * 8u;              // 0x090
+static const uint32_t kSamHostOwnOff  = kIclHostOwnBase + kSamRegNum * 4u;           // 0x0B8
+static const uint32_t kSamGpiIsOff    = kIclGpiIsBase + kSamRegNum * 4u;             // 0x108
+static const uint32_t kSamGpiIeOff    = kIclGpiIeBase + kSamRegNum * 4u;             // 0x118
+
+static const uint32_t kPwrPadNo       = 11u;   // hw_pin 11 - pin_base 0
+static const uint32_t kPwrRegNum      = 1u;    // GPP_B
+static const uint32_t kPwrBit         = 3u;    // GPP_B3
+static const uint32_t kPwrHostOwnOff  = kIclHostOwnBase + kPwrRegNum * 4u;           // 0x0B4
+static const uint32_t kPwrGpiIsOff    = kIclGpiIsBase + kPwrRegNum * 4u;             // 0x104
+static const uint32_t kPwrGpiIeOff    = kIclGpiIeBase + kPwrRegNum * 4u;             // 0x114
+
+static const uint32_t kPadCfgRxState  = 1u << 1;
+static const uint32_t kPadCfgRxDis    = 1u << 9;
+static const uint32_t kPadCfgPmodeMsk = 0xFu << 10;
+static const uint32_t kPadCfgRoutMsk  = 0xFu << 17; // NMI/SMI/SCI/IOxAPIC direct routing
+static const uint32_t kPadCfgRxInv    = 1u << 23;
+static const uint32_t kPadCfgRxEvMsk  = 3u << 25;
+static const uint32_t kPadCfgRxEvEdge = 1u << 25;
+
+static bool sl3InitCommunityGeom(volatile uint32_t *base, uint32_t maxPadNo, uint32_t &padBarOut, uint32_t &strideOut)
+{
+	if (!base) return false;
+	uint32_t rev = (base[kIclRevId / 4u] >> 16) & 0xFFFFu;
+	uint32_t padbar = base[kIclPadBar / 4u];
+	uint32_t stride = (rev >= 0x94u) ? 16u : 8u;
+	if (padbar == 0 || padbar == 0xFFFFFFFFu || (padbar & 3u) != 0) return false;
+	if ((uint64_t)padbar + (uint64_t)(maxPadNo + 1u) * stride > 0x10000ULL) return false;
+	padBarOut = padbar;
+	strideOut = stride;
+	return true;
+}
+
+void S0ixStandby::sl3SetupSamWake()
+{
+	if (!sl3WakeTypeKey) sl3WakeTypeKey = OSSymbol::withCString(kIOPMRootDomainWakeTypeKey);
+	if (!sl3WakeTypeUser) sl3WakeTypeUser = OSString::withCString("User");
+
+	// Find LID0 (PNP0C0D) once for wake-time lid verification.
+	if (!sl3LidDev) {
+		if (const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane")) {
+			if (IORegistryIterator *it = IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively)) {
+				OSString *hid = OSString::withCString("PNP0C0D");
+				while (IORegistryEntry *e = it->getNextObject()) {
+					IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, e);
+					if (d && hid && d->compareName(hid, nullptr)) {
+						sl3LidDev = d;
+						sl3LidDev->retain();
+						break;
+					}
+				}
+				OSSafeReleaseNULL(hid);
+				it->release();
+			}
+		}
+	}
+
+	if (sl3GpioMapped) return;
+	// Only Ice Lake-LP (CPU model 0x7E) uses this GPI0 community layout.
+	if (cpuModel != 0x7Eu) {
+		setProperty("SL3 SAM wake", "off (not Ice Lake-LP)");
+		return;
+	}
+
+	IOService *gpioDev = nullptr;
+	if (OSDictionary *m = nameMatching("INT3455")) {
+		if (OSIterator *it = getMatchingServices(m)) {
+			if (IOService *s = OSDynamicCast(IOService, it->getNextObject())) {
+				gpioDev = s;
+				gpioDev->retain();
+			}
+			it->release();
+		}
+		m->release();
+	}
+	if (!gpioDev) {
+		setProperty("SL3 SAM wake", "pending: INT3455 (GPI0) not matched yet");
+		return;
+	}
+
+	// Read GPI0 IOAPIC GSI from IOInterruptSpecifiers[0].
+	if (OSObject *prop = gpioDev->copyProperty("IOInterruptSpecifiers")) {
+		OSArray *specs = OSDynamicCast(OSArray, prop);
+		OSData *spec = specs ? OSDynamicCast(OSData, specs->getObject(0)) : nullptr;
+		if (spec && spec->getLength() >= 4) {
+			uint32_t gsi = 0;
+			memcpy(&gsi, spec->getBytesNoCopy(), sizeof(gsi));
+			if (sl3Ioapic && gsi >= sl3IoapicBase && (gsi - sl3IoapicBase) <= sl3IoapicMaxEntry) {
+				sl3GpioGsi = gsi;
+				sl3GpioPin = gsi - sl3IoapicBase;
+				sl3GpioPinValid = true;
+			}
+		}
+		prop->release();
+	}
+
+	// Map Community 0 (read-only diag for GPP_B3) and Community 1 (RW for GPP_F10).
+	if (gpioDev->getDeviceMemoryCount() >= 2) {
+		if (IODeviceMemory *m0 = gpioDev->getDeviceMemoryWithIndex(0)) {
+			IOByteCount segLen = 0;
+			addr64_t phys = (m0->getLength() >= 0x10000) ? m0->getPhysicalSegment(0, &segLen) : 0;
+			if (phys && segLen >= 0x10000) {
+				if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, 0x10000, kIODirectionIn)) {
+					sl3GpioCom0Map = md->map(kIOMapInhibitCache);
+					md->release();
+					if (sl3GpioCom0Map) {
+						volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(sl3GpioCom0Map->getVirtualAddress());
+						if (sl3InitCommunityGeom(p, kPwrPadNo, sl3GpioCom0PadBar, sl3GpioCom0Stride))
+							sl3GpioCom0 = p;
+						else
+							OSSafeReleaseNULL(sl3GpioCom0Map);
+					}
+				}
+			}
+		}
+		if (IODeviceMemory *m1 = gpioDev->getDeviceMemoryWithIndex(1)) {
+			IOByteCount segLen = 0;
+			addr64_t phys = (m1->getLength() >= 0x10000) ? m1->getPhysicalSegment(0, &segLen) : 0;
+			if (phys && segLen >= 0x10000) {
+				if (IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(phys, 0x10000, kIODirectionInOut)) {
+					sl3GpioCom1Map = md->map(kIOMapInhibitCache);
+					md->release();
+					if (sl3GpioCom1Map) {
+						volatile uint32_t *p = reinterpret_cast<volatile uint32_t *>(sl3GpioCom1Map->getVirtualAddress());
+						if (sl3InitCommunityGeom(p, kSamPadNo, sl3GpioCom1PadBar, sl3GpioCom1Stride))
+							sl3GpioCom1 = p;
+						else
+							OSSafeReleaseNULL(sl3GpioCom1Map);
+					}
+				}
+			}
+		}
+	}
+	gpioDev->release();
+
+	sl3GpioMapped = (sl3GpioCom1 != nullptr);
+	sl3PublishBootPads();
+
+	char buf[192];
+	snprintf(buf, sizeof(buf), "%s (s0ixsamwake=%u); GPI0 GSI %u (pin %u %s), Com0 %s, Com1 %s; PWRBTN User wake %s",
+	         sl3SamWakeMode == 0 ? "diag only" : (sl3SamWakeMode == 1 ? "armed (HID DarkWake->FullWake)" : "armed (direct User wake)"),
+	         sl3SamWakeMode, sl3GpioGsi, sl3GpioPin, sl3GpioPinValid ? "ok" : "invalid",
+	         sl3GpioCom0 ? "ok" : "no", sl3GpioCom1 ? "ok" : "no",
+	         (sl3ClearPwrbtnSts && sl3PwrbtnUserWake) ? "on" : "off");
+	setProperty("SL3 SAM wake", buf);
+	LOG("SL3 SAM wake: %s", buf);
+}
+
+void S0ixStandby::sl3PublishBootPads()
+{
+	char buf[256];
+	size_t n = 0;
+	buf[0] = 0;
+	if (sl3GpioCom1) {
+		uint32_t pad0 = sl3GpioCom1[(sl3GpioCom1PadBar + kSamPadNo * sl3GpioCom1Stride) / 4u];
+		uint32_t own  = (sl3GpioCom1[kSamPadOwnOff / 4u] >> kSamPadOwnShift) & 0xFu;
+		uint32_t lock = (sl3GpioCom1[kSamLockOff / 4u] >> kSamBit) & 1u;
+		uint32_t hown = (sl3GpioCom1[kSamHostOwnOff / 4u] >> kSamBit) & 1u;
+		uint32_t is   = (sl3GpioCom1[kSamGpiIsOff / 4u] >> kSamBit) & 1u;
+		uint32_t ie   = (sl3GpioCom1[kSamGpiIeOff / 4u] >> kSamBit) & 1u;
+		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
+		      "GPP_F10(0xAA): PAD0=0x%08x RX=%u RXEV=%u OWN=%u LOCK=%u HOWN=%u IS=%u IE=%u",
+		      pad0, (pad0 >> 1) & 1u, (pad0 >> 25) & 3u, own, lock, hown, is, ie));
+	}
+	if (sl3GpioCom0) {
+		uint32_t pad0 = sl3GpioCom0[(sl3GpioCom0PadBar + kPwrPadNo * sl3GpioCom0Stride) / 4u];
+		uint32_t hown = (sl3GpioCom0[kPwrHostOwnOff / 4u] >> kPwrBit) & 1u;
+		uint32_t is   = (sl3GpioCom0[kPwrGpiIsOff / 4u] >> kPwrBit) & 1u;
+		uint32_t ie   = (sl3GpioCom0[kPwrGpiIeOff / 4u] >> kPwrBit) & 1u;
+		snAdd(n, sizeof(buf), snprintf(buf + n, sizeof(buf) - n,
+		      "%sGPP_B3(0x23): PAD0=0x%08x RX=%u RXEV=%u HOWN=%u IS=%u IE=%u",
+		      n ? " | " : "", pad0, (pad0 >> 1) & 1u, (pad0 >> 25) & 3u, hown, is, ie));
+	}
+	if (n) setProperty("SL3 GPIO pads at boot", buf);
+}
+
+void S0ixStandby::sl3ReportUserWake(const char *source)
+{
+	IOPMrootDomain *root = getPMRootDomain();
+	if (!root || !sl3WakeTypeKey || !sl3WakeTypeUser) {
+		snprintf(sl3LastUserWake, sizeof(sl3LastUserWake), "%s: no root domain", source);
+		return;
+	}
+	// Check live firmware _LID before promoting to FullWake (never light up inside a closed lid).
+	if (sl3LidDev) {
+		UInt32 lidVal = 0;
+		if (sl3LidDev->evaluateInteger("_LID", &lidVal) != kIOReturnSuccess) {
+			snprintf(sl3LastUserWake, sizeof(sl3LastUserWake), "%s: _LID eval failed (kept dark)", source);
+			return;
+		}
+		if (!lidVal) {
+			snprintf(sl3LastUserWake, sizeof(sl3LastUserWake), "%s: lid closed (kept dark)", source);
+			return;
+		}
+	} else if (!sl3LidOpenAtSleep) {
+		snprintf(sl3LastUserWake, sizeof(sl3LastUserWake), "%s: lid closed at sleep and no LID0 (kept dark)", source);
+		return;
+	}
+	OSObject *obj = root->copyProperty(kIOPMRootDomainWakeTypeKey);
+	OSString *cur = OSDynamicCast(OSString, obj);
+	if (cur && cur->getLength() > 0) {
+		snprintf(sl3LastUserWake, sizeof(sl3LastUserWake), "%s: kept existing Wake Type '%s'", source, cur->getCStringNoCopy());
+	} else {
+		root->setProperty(sl3WakeTypeKey, sl3WakeTypeUser);
+		sl3UserWakeCount++;
+		snprintf(sl3LastUserWake, sizeof(sl3LastUserWake), "%s: published Wake Type 'User' (total %u)", source, sl3UserWakeCount);
+	}
+	OSSafeReleaseNULL(obj);
+}
+
+void S0ixStandby::sl3PublishSamWake()
+{
+	if (sl3LastUserWake[0])
+		setProperty("SL3 User wake", sl3LastUserWake);
+	if (!sl3SamDiagValid) return;
+	sl3SamDiagValid = false;
+	char buf[384];
+	snprintf(buf, sizeof(buf),
+	         "mode=%u lidOpen=%u arm=%s; samWakes=%u gpioUnmasks=%u; "
+	         "IRQ%u RTE 0x%08x->0x%08x (IRR=%u); "
+	         "GPP_F10 halt: PAD0=0x%08x(RX=%u) HOWN=%u IS=%u IE=%u OWN=%u LOCK=%u | "
+	         "armed: PAD0=0x%08x IE=%u | "
+	         "active: PAD0=0x%08x(RX=%u) IS=%u IE=%u",
+	         sl3SamWakeMode, sl3LidOpenAtSleep ? 1u : 0u, sl3SamArmNote[0] ? sl3SamArmNote : "-",
+	         sl3SamWakeCount, sl3GpioUnmaskCount,
+	         sl3GpioGsi, sl3GpioRteAtHalt, sl3GpioRteAtActive, (sl3GpioRteAtActive >> 14) & 1u,
+	         sl3SamPad0AtHalt, (sl3SamPad0AtHalt >> 1) & 1u, (sl3SamHostOwnAtHalt >> kSamBit) & 1u,
+	         (sl3SamIsAtHalt >> kSamBit) & 1u, (sl3SamIeAtHalt >> kSamBit) & 1u,
+	         sl3SamOwnAtHalt, sl3SamLockAtHalt,
+	         sl3SamPad0Armed, (sl3SamIeArmed >> kSamBit) & 1u,
+	         sl3SamPad0AtActive, (sl3SamPad0AtActive >> 1) & 1u,
+	         (sl3SamIsAtActive >> kSamBit) & 1u, (sl3SamIeAtActive >> kSamBit) & 1u);
+	setProperty("SL3 SAM wake at last halt", buf);
+
+	if (sl3GpioCom0) {
+		char pb[192];
+		snprintf(pb, sizeof(pb),
+		         "GPP_B3(0x23) halt: PAD0=0x%08x(RX=%u) IS=%u IE=%u | active: PAD0=0x%08x(RX=%u) IS=%u",
+		         sl3PwrPad0AtHalt, (sl3PwrPad0AtHalt >> 1) & 1u,
+		         (sl3PwrIsAtHalt >> kPwrBit) & 1u, (sl3PwrIeAtHalt >> kPwrBit) & 1u,
+		         sl3PwrPad0AtActive, (sl3PwrPad0AtActive >> 1) & 1u, (sl3PwrIsAtActive >> kPwrBit) & 1u);
+		setProperty("SL3 PWRBTN pad at last halt", pb);
+	}
 }
 
 void S0ixStandby::sl3PublishSci()
@@ -744,6 +1028,7 @@ void S0ixStandby::sl3StartAfterMeter()
 void S0ixStandby::sl3StartAfterWakeInfo()
 {
 	sl3SetupSci();
+	sl3SetupSamWake();
 	sl3SetupWatchdog();
 
 	if (sl3GpeKeep && workLoop && gpe0EnPort && ecGpe != 0xFFFFFFFFu) {
@@ -812,6 +1097,13 @@ void S0ixStandby::sl3Free()
 	OSSafeReleaseNULL(sl3LapicMap);
 	sl3Ioapic = nullptr;
 	OSSafeReleaseNULL(sl3IoapicMap);
+	sl3GpioCom0 = nullptr;
+	OSSafeReleaseNULL(sl3GpioCom0Map);
+	sl3GpioCom1 = nullptr;
+	OSSafeReleaseNULL(sl3GpioCom1Map);
+	OSSafeReleaseNULL(sl3LidDev);
+	OSSafeReleaseNULL(sl3WakeTypeKey);
+	OSSafeReleaseNULL(sl3WakeTypeUser);
 	if (sl3WakeCheck) {
 		thread_call_cancel_wait(sl3WakeCheck);
 		thread_call_free(sl3WakeCheck);
@@ -821,6 +1113,8 @@ void S0ixStandby::sl3Free()
 
 void S0ixStandby::sl3BattTick()
 {
+	if (!sl3GpioMapped && cpuModel == 0x7Eu)
+		sl3SetupSamWake();
 	if (sl3L12D0Mode && !sl3InSleep && !sl3L12D0Done)
 		sl3ApplyNvmeL12D0("retry");
 	if (s0ixDebugEnabled()) sl3PublishLiveCStates();
@@ -849,6 +1143,16 @@ void S0ixStandby::sl3BattTick()
 void S0ixStandby::sl3OnSleepStart()
 {
 	sl3InSleep = true;
+	sl3PwrbtnWoke = false;
+	sl3SamWoke = false;
+	sl3LidOpenAtSleep = false;
+	if (IOPMrootDomain *root = getPMRootDomain()) {
+		if (OSObject *cs = root->copyProperty("AppleClamshellState")) {
+			if (OSBoolean *b = OSDynamicCast(OSBoolean, cs))
+				sl3LidOpenAtSleep = b->isFalse();
+			cs->release();
+		}
+	}
 	if (sl3L12D0Timer) sl3L12D0Timer->cancelTimeout();
 	if (sl3WakeCheck) thread_call_cancel(sl3WakeCheck);
 }
@@ -898,6 +1202,18 @@ void S0ixStandby::sl3OnWakeLate()
 		sl3PmcExtraSnapValid = true;
 		sl3PmcExtraHalt = false;
 	}
+	// Promote hardware user wakes (PWRBTN, and SAM in mode 2) directly to FullWake
+	// before IOPMrootDomain::powerChangeDone() reads "Wake Type".
+	if (lastSleepType == kSleepTypeDeepIdle) {
+		if (sl3PwrbtnWoke && sl3PwrbtnUserWake) {
+			sl3ReportUserWake("PWRBTN");
+		} else if (sl3SamWoke) {
+			if (sl3SamWakeMode >= 2)
+				sl3ReportUserWake("SAM(GPP_F10)");
+			else
+				snprintf(sl3LastUserWake, sizeof(sl3LastUserWake), "SAM(GPP_F10): DarkWake (mode 1, awaiting HID)");
+		}
+	}
 	sl3InSleep = false;
 	sl3WakeStep = 4;
 }
@@ -906,6 +1222,12 @@ void S0ixStandby::sl3OnWakeLate()
 void S0ixStandby::sl3Quiesce()
 {
 	sl3PwrbtnCleared = false;
+	sl3PwrbtnWoke = false;
+	sl3SamArmed = false;
+	sl3SamWoke = false;
+	sl3GpioUnmasked = false;
+	sl3SamTouchedMask = 0;
+	sl3SamArmNote[0] = 0;
 	if (!sl3InSleep) {
 		sl3WdogDeadline = 0;
 		return;
@@ -929,8 +1251,72 @@ void S0ixStandby::sl3Quiesce()
 				sl3SciUnmasked = true;
 				sl3SciUnmaskCount++;
 			}
+			if (sl3GpioPinValid)
+				sl3GpioRteAtHalt = ioapicRead(sl3Ioapic, 0x10u + 2u * sl3GpioPin);
 			sl3Ioapic[0] = sel;
 			sl3SciValid = true;
+		}
+		if (sl3GpioCom0) {
+			sl3PwrPad0AtHalt = sl3GpioCom0[(sl3GpioCom0PadBar + kPwrPadNo * sl3GpioCom0Stride) / 4u];
+			sl3PwrIsAtHalt   = sl3GpioCom0[kPwrGpiIsOff / 4u];
+			sl3PwrIeAtHalt   = sl3GpioCom0[kPwrGpiIeOff / 4u];
+		}
+		if (sl3GpioCom1) {
+			const uint32_t padIdx = (sl3GpioCom1PadBar + kSamPadNo * sl3GpioCom1Stride) / 4u;
+			sl3SamPad0AtHalt    = sl3GpioCom1[padIdx];
+			sl3SamHostOwnAtHalt = sl3GpioCom1[kSamHostOwnOff / 4u];
+			sl3SamIsAtHalt      = sl3GpioCom1[kSamGpiIsOff / 4u];
+			sl3SamIeAtHalt      = sl3GpioCom1[kSamGpiIeOff / 4u];
+			sl3SamOwnAtHalt     = (sl3GpioCom1[kSamPadOwnOff / 4u] >> kSamPadOwnShift) & 0xFu;
+			sl3SamLockAtHalt    = (sl3GpioCom1[kSamLockOff / 4u] >> kSamBit) & 1u;
+			sl3SamPad0Armed     = sl3SamPad0AtHalt;
+			sl3SamIsArmed       = sl3SamIsAtHalt;
+			sl3SamIeArmed       = sl3SamIeAtHalt;
+			sl3SamDiagValid     = true;
+
+			if (sl3SamWakeMode == 0) {
+				snprintf(sl3SamArmNote, sizeof(sl3SamArmNote), "off");
+			} else if (!sl3LidOpenAtSleep) {
+				snprintf(sl3SamArmNote, sizeof(sl3SamArmNote), "skipped(lid-closed)");
+			} else if (!sl3Ioapic || !sl3GpioPinValid) {
+				snprintf(sl3SamArmNote, sizeof(sl3SamArmNote), "skipped(no-ioapic)");
+			} else if (sl3SamOwnAtHalt != 0) {
+				snprintf(sl3SamArmNote, sizeof(sl3SamArmNote), "skipped(not-host-owned)");
+			} else if ((sl3GpioRteAtHalt & 0xFFu) < 0x20u) {
+				snprintf(sl3SamArmNote, sizeof(sl3SamArmNote), "skipped(bad-vec)");
+			} else if (!((sl3SamHostOwnAtHalt >> kSamBit) & 1u) && sl3SamLockAtHalt) {
+				snprintf(sl3SamArmNote, sizeof(sl3SamArmNote), "skipped(locked-acpi)");
+			} else {
+				// Ensure GPP_F10 is host-owned GPIO input with rising-edge trigger and GPI_IE enabled.
+				if (!((sl3SamHostOwnAtHalt >> kSamBit) & 1u)) {
+					sl3GpioCom1[kSamHostOwnOff / 4u] = sl3SamHostOwnAtHalt | (1u << kSamBit);
+					sl3SamTouchedMask |= 1u;
+				}
+				uint32_t wantPad = (sl3SamPad0AtHalt & ~(kPadCfgPmodeMsk | kPadCfgRxDis | kPadCfgRoutMsk | kPadCfgRxInv | kPadCfgRxEvMsk)) | kPadCfgRxEvEdge;
+				if (wantPad != sl3SamPad0AtHalt && !sl3SamLockAtHalt) {
+					sl3GpioCom1[padIdx] = wantPad;
+					sl3SamTouchedMask |= 2u;
+				}
+				// Clear any stale edge latched during sleep entry before unmasking IRQ 14.
+				sl3GpioCom1[kSamGpiIsOff / 4u] = (1u << kSamBit);
+				if (!((sl3SamIeAtHalt >> kSamBit) & 1u)) {
+					sl3GpioCom1[kSamGpiIeOff / 4u] = sl3SamIeAtHalt | (1u << kSamBit);
+					sl3SamTouchedMask |= 4u;
+				}
+				sl3SamPad0Armed = sl3GpioCom1[padIdx];
+				sl3SamIsArmed   = sl3GpioCom1[kSamGpiIsOff / 4u];
+				sl3SamIeArmed   = sl3GpioCom1[kSamGpiIeOff / 4u];
+
+				uint32_t sel = sl3Ioapic[0];
+				if (sl3GpioRteAtHalt & (1u << 16)) {
+					ioapicWrite(sl3Ioapic, 0x10u + 2u * sl3GpioPin, sl3GpioRteAtHalt & ~(1u << 16));
+					sl3GpioUnmasked = true;
+					sl3GpioUnmaskCount++;
+				}
+				sl3Ioapic[0] = sel;
+				sl3SamArmed = true;
+				snprintf(sl3SamArmNote, sizeof(sl3SamArmNote), "armed(t=0x%x)", sl3SamTouchedMask);
+			}
 		}
 	}
 	if (lastSleepType == kSleepTypeDeepIdle && sl3XsqdEnable)
@@ -963,17 +1349,64 @@ void S0ixStandby::sl3Active()
 	sl3XsqdExit();
 	if (sl3WdogDeadline && rdtsc() >= sl3WdogDeadline)
 		sl3WdogFired++;
-	if (sl3Ioapic && (sl3SciUnmasked || sl3SciValid)) {
+	if (sl3GpioCom0) {
+		sl3PwrPad0AtActive = sl3GpioCom0[(sl3GpioCom0PadBar + kPwrPadNo * sl3GpioCom0Stride) / 4u];
+		sl3PwrIsAtActive   = sl3GpioCom0[kPwrGpiIsOff / 4u];
+	}
+	if (sl3GpioCom1 && sl3SamDiagValid) {
+		const uint32_t padIdx = (sl3GpioCom1PadBar + kSamPadNo * sl3GpioCom1Stride) / 4u;
+		sl3SamPad0AtActive    = sl3GpioCom1[padIdx];
+		sl3SamHostOwnAtActive = sl3GpioCom1[kSamHostOwnOff / 4u];
+		sl3SamIsAtActive      = sl3GpioCom1[kSamGpiIsOff / 4u];
+		sl3SamIeAtActive      = sl3GpioCom1[kSamGpiIeOff / 4u];
+	}
+	if (sl3Ioapic && (sl3SciUnmasked || sl3SciValid || sl3GpioUnmasked || sl3GpioPinValid)) {
 		uint32_t sel = sl3Ioapic[0];
-		sl3SciRteAtActive = ioapicRead(sl3Ioapic, 0x10u + 2u * sl3SciPin);
-		if (sl3SciUnmasked) {
-			ioapicWrite(sl3Ioapic, 0x10u + 2u * sl3SciPin, sl3SciRteAtHalt);
-			sl3SciUnmasked = false;
+		if (sl3SciUnmasked || sl3SciValid) {
+			sl3SciRteAtActive = ioapicRead(sl3Ioapic, 0x10u + 2u * sl3SciPin);
+			if (sl3SciUnmasked) {
+				ioapicWrite(sl3Ioapic, 0x10u + 2u * sl3SciPin, sl3SciRteAtHalt);
+				sl3SciUnmasked = false;
+			}
+		}
+		if (sl3GpioPinValid) {
+			sl3GpioRteAtActive = ioapicRead(sl3Ioapic, 0x10u + 2u * sl3GpioPin);
+			bool samIs = (sl3SamIsAtActive & (1u << kSamBit)) != 0;
+			bool gpioIrr = (sl3GpioRteAtActive & (1u << 14)) != 0;
+			bool samRx = (sl3SamPad0AtActive & kPadCfgRxState) != 0;
+			if (sl3SamArmed) {
+				if (samIs || (gpioIrr && samRx)) {
+					sl3SamWoke = true;
+					sl3SamWakeCount++;
+				}
+				sl3SamArmed = false;
+			}
+			if (sl3GpioUnmasked) {
+				ioapicWrite(sl3Ioapic, 0x10u + 2u * sl3GpioPin, sl3GpioRteAtHalt);
+				sl3GpioUnmasked = false;
+			}
 		}
 		sl3Ioapic[0] = sel;
 	}
+	if (sl3GpioCom1 && (sl3SamTouchedMask || (sl3SamIsAtActive & (1u << kSamBit)))) {
+		// Clear GPP_F10 GPI_IS before picSleepWake(0) reopens IRQ 14 (prevents storm before VoodooGPIO resumes).
+		if (sl3SamIsAtActive & (1u << kSamBit))
+			sl3GpioCom1[kSamGpiIsOff / 4u] = (1u << kSamBit);
+		if (sl3SamTouchedMask & 4u)
+			sl3GpioCom1[kSamGpiIeOff / 4u] = sl3SamIeAtHalt;
+		if (sl3SamTouchedMask & 2u) {
+			const uint32_t padIdx = (sl3GpioCom1PadBar + kSamPadNo * sl3GpioCom1Stride) / 4u;
+			sl3GpioCom1[padIdx] = sl3SamPad0AtHalt;
+		}
+		if (sl3SamTouchedMask & 1u)
+			sl3GpioCom1[kSamHostOwnOff / 4u] = sl3SamHostOwnAtHalt;
+		sl3SamTouchedMask = 0;
+	}
 	if (pwrbtnArmed && sl3ClearPwrbtnSts && !sl3PwrbtnCleared && pm1StsPort) {
-		if (pm1StsAtWake & (1u << 8)) sl3PwrbtnWakes++;
+		if (pm1StsAtWake & (1u << 8)) {
+			sl3PwrbtnWakes++;
+			sl3PwrbtnWoke = true;
+		}
 		outw(pm1StsPort, (uint16_t)(1u << 8));   // W1C: clear before ACPI looks (control-method button)
 		sl3PwrbtnCleared = true;
 	}
@@ -986,6 +1419,7 @@ void S0ixStandby::sl3Publish()
 	if (sl3WdogSecs) setProperty("Watchdog wakes", (unsigned long long)sl3WdogFired, 32);
 	if (sl3GpeKeepTimer) setProperty("GPE keep-alive re-enables", (unsigned long long)sl3GpeKeepCount, 32);
 	sl3PublishSci();
+	sl3PublishSamWake();
 	if (sl3PmcDiagSnapValid) {
 		sl3PmcDiagSnapValid = false;
 		sl3PublishPmcDiag("PMC at last halt", sl3LtrSnap, sl3PfearSnap, sl3PmCfgSnap);

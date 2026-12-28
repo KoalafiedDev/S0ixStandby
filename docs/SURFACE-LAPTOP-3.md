@@ -7,11 +7,16 @@ hibernation does.
 
 ## Result
 
-- Lid close enters Deep Idle; lid open and the power button wake within a second (with `SL3DisplayFix`).
+- Lid close enters Deep Idle; lid open, a single power-button press, built-in keyboard keys,
+  and touchpad input wake directly to FullWake within a second (with `SL3DisplayFix` and
+  `s0ixsamwake=2`).
 - During the Deep Idle halt the CPU package reaches PC10 (99-100 %) and display reaches DC9.
 - On battery, macOS transitions from Deep Idle to S4 standby hibernation (`hibernatemode 3`,
-  `standby 1`, `HibernationFixup` `hbfx-ahbm=181`) after 1.5 h (< 50 % battery) / 3 h (>= 50 %),
+  `standby 1`, `HibernationFixup` `hbfx-ahbm=53`) after 1.5 h (< 50 % battery) / 3 h (>= 50 %),
   reducing overnight battery drain to near zero.
+  Don't add HibernationFixup flag 128 (`DisableStimulusDarkWakeActivityTickle`, e.g. `hbfx-ahbm=181`).
+  Its `evaluatePolicy` hook drops `kStimulusDarkWakeActivityTickle`, so a lid-open or
+  power-button wake stays a DarkWake (keyboard backlight on, panel off) and re-sleeps after ~5 s.
 - `SLP_S0` (platform S0ix) itself remains 0; see "Open issues".
 
 ## What is needed
@@ -29,12 +34,22 @@ Boot arguments:
 ```
 s0ixecgpe=0x4D s0ixecwake=1 s0ixsciwake=1 s0ixpwrbtn=1 s0ixgpekeep=1
 s0ixhdapm=1 s0ixhdapg=0 s0ixacnortc=1 s0ixd3=1 s0ixwifipm=1 s0ixl12d0=1
+s0ixsamwake=2
 ```
 
 - `s0ixsciwake=1`: macOS masks the SCI (IRQ 9) in the IOAPIC for Deep Idle, so no ACPI event can
   wake the CPU. The kext unmasks it for the halt only.
 - `s0ixpwrbtn=1`: the FADT says "control-method power button", so macOS never enables the fixed
-  power button event. The kext arms `PWRBTN_EN` for the halt and clears it again at wake.
+  power button event. The kext arms `PWRBTN_EN` for the halt, clears `PWRBTN_STS` at wake, and
+  publishes `Wake Type = "User"` on `IOPMrootDomain` (guarded by live ACPI `_LID`) so a single
+  press wakes directly to FullWake instead of DarkWake (opt out with `s0ixpwrbtnuser=0`).
+- `s0ixsamwake=1|2`: arms the Surface Aggregator Module (SAM) wake GPIO (`0xAA` = `GPP_F10`,
+  `GPI0` Community 1 pad 55, IOAPIC IRQ 14) during Deep Idle **only when the lid is open**, so
+  built-in keyboard keys and touchpad input wake the laptop. Mode `1` lets SAM's replayed HID
+  events promote DarkWake to FullWake; mode `2` (recommended) also publishes `Wake Type = "User"`
+  directly (guarded by live `_LID`) for instant single-tap touchpad and keypress FullWake.
+  Requires the `VoodooGPIO` `intel_pinctrl_resume()` `GPI_IE` fix and `SurfaceSerialHubDriver`
+  sleep BAT-event mute in `BigSurfaceSLB3`.
 - `s0ixecgpe=0x4D s0ixecwake=1`: the lid GPE; armed for the halt.
 - `s0ixgpekeep=1`: ACPICA does not runtime-enable a GPE that a `_PRW` refers to, so with
   `SSDT-LID-PRW` lid-close events would be ignored while awake. The kext keeps GPE 0x4D enabled.
@@ -65,6 +80,14 @@ s0ixhdapm=1 s0ixhdapg=0 s0ixacnortc=1 s0ixd3=1 s0ixwifipm=1 s0ixl12d0=1
 - **Built-in keyboard/touchpad dead after S4 hibernation resume:** SAM drops host event
   registrations across S4 power-off, so `BigSurfaceSLB3` must re-enable all registered SAM event
   handlers when waking from hibernation (`IOPMSystemSleepType` 3-6 or `IOHibernateState == 2`).
+- **Built-in keyboard/touchpad wake & power-button level tracking (`BigSurfaceSLB3` + `VoodooGPIO`):**
+  upstream `VoodooGPIO::intel_pinctrl_resume()` indexed `communities->regs` instead of
+  `community->regs`, wiping Community 1..3 `GPI_IE` (including SAM wake pin `0xAA` / `GPP_F10`)
+  after the first sleep, and `VoodooGPIO::getPinStatus()` computed pad offsets from
+  `pad_group->base` instead of `intel_get_padcfg()`, causing `GPP_B3` (`0x23`) to always read `1`.
+  Fixing both in `VoodooGPIO` restores SAM GPIO wake across sleeps and enables true hardware
+  level-aware power-button tracking in `SurfaceButtonDriver`, while muting `SSH_TC_BAT` events in
+  `SurfaceSerialHubDriver` during sleep prevents battery updates from triggering spurious SAM wakes.
 - **10 s black screen at boot/wake & intermittent black boots:** solved by `SL3DisplayFix` (DDI B
   HPD mask, plus `displaypolicyd`/AGDP, DBUF Slice 2 guard, and Ice Lake HDMI/DP audio) and
   `dbuf-optimizer-delay = <00000000>`.
@@ -85,7 +108,7 @@ Even with those active, `SLP_S0` remains `0` on macOS: `Last SLP_S0 blockers at 
 bit 22) set unless Windows ACPI power methods run across Display, HDA, Wi-Fi, and BT. Diagnostic
 flags (`s0ixrpd3=1`, `s0ixxsqd=1`, `s0ixmphy=<hexmask>`, `s0ixslps0dbg=1`) are included in
 `S0ixSL3.cpp` for probing, while real overnight battery life is solved cleanly via S4 standby
-hibernation (`pmset -b hibernatemode 3 standby 1` + `HibernationFixup` `hbfx-ahbm=181`).
+hibernation (`pmset -b hibernatemode 3 standby 1` + `HibernationFixup` `hbfx-ahbm=53`).
 
 ## v0.11.9 port (`surface-laptop-3-v0.11.9` branch)
 
@@ -98,8 +121,9 @@ extensions isolated in `S0ixStandby/S0ixSL3.cpp` (plus the Cannon Point / Ice La
   always-on `PME status at wake`, `s0ixhaltgpe` / `s0ixlidpoll` lid helpers, and updated companion
   app (History, Tests, Help panes).
 - **Retained SL3 extensions:** `name=1` boot-arg fallback for `SecureBootModel`, `s0ixsciwake=1`
-  (IOAPIC SCI unmask), `s0ixpwrbtn=1` alias (`-s0ixpwrbtnwake` + `PWRBTN_STS` clear),
-  `s0ixgpekeep=1`, `s0ixl12d0=1|2` (D0-time NVMe L1.2 + `CLKREQ#` + LTR), `s0ixslps0dbg=1`,
+  (IOAPIC SCI unmask), `s0ixpwrbtn=1` alias (`-s0ixpwrbtnwake` + `PWRBTN_STS` clear + direct
+  `Wake Type = "User"` promotion, opt-out `s0ixpwrbtnuser=0`), `s0ixsamwake=1|2` (lid-open SAM
+  GPIO `0xAA` / `GPP_F10` keyboard & touchpad wake via `GPI0` IRQ 14), `s0ixgpekeep=1`, `s0ixl12d0=1|2` (D0-time NVMe L1.2 + `CLKREQ#` + LTR), `s0ixslps0dbg=1`,
   `s0ixrt=1` / `s0ixrpd3=1` (NVMe root port `RP09` D3hot without touching `01:00.0`), `s0ixxsqd=1`
   (PMC `PWRM+0x1B1C` bit 22 test), `s0ixmphy=<hexmask>` (`PWRM+0x10D0` ModPHY PG test),
   `s0ixwdog=N`, and `s0ixwakepanic=N`.

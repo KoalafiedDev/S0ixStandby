@@ -581,14 +581,45 @@ private:
 	void sl3SetupWatchdog();
 	// s0ixsciwake=1 & s0ixpwrbtn=1
 	bool sl3SciWake {false}, sl3ClearPwrbtnSts {false}, sl3PwrbtnCleared {false};
+	bool sl3PwrbtnUserWake {true}, sl3PwrbtnWoke {false};
 	IOMemoryMap *sl3IoapicMap {nullptr};
 	volatile uint32_t *sl3Ioapic {nullptr};
+	uint32_t sl3IoapicBase {0}, sl3IoapicMaxEntry {0};
 	uint32_t sl3SciGsi {0xFFFFFFFFu}, sl3SciPin {0};
 	uint32_t sl3SciRteAtHalt {0}, sl3SciRteAtActive {0}, sl3TprAtHalt {0}, sl3PprAtHalt {0};
 	bool sl3SciUnmasked {false}, sl3SciValid {false};
 	uint32_t sl3SciUnmaskCount {0}, sl3PwrbtnWakes {0};
+	const OSSymbol *sl3WakeTypeKey {nullptr};
+	OSString *sl3WakeTypeUser {nullptr};
+	IOACPIPlatformDevice *sl3LidDev {nullptr};
+	bool sl3LidOpenAtSleep {false};
+	uint32_t sl3UserWakeCount {0};
+	char sl3LastUserWake[128] {};
+	// s0ixsamwake=1|2: Surface Laptop 3 SAM wake GPIO (0xAA = GPP_F10, Community 1 pad 55, GPI0 IRQ 14)
+	uint8_t sl3SamWakeMode {0};
+	bool sl3GpioMapped {false}, sl3GpioPinValid {false}, sl3GpioUnmasked {false}, sl3SamArmed {false}, sl3SamWoke {false};
+	IOMemoryMap *sl3GpioCom0Map {nullptr}, *sl3GpioCom1Map {nullptr};
+	volatile uint32_t *sl3GpioCom0 {nullptr}, *sl3GpioCom1 {nullptr};
+	uint32_t sl3GpioCom0PadBar {0}, sl3GpioCom0Stride {0};
+	uint32_t sl3GpioCom1PadBar {0}, sl3GpioCom1Stride {0};
+	uint32_t sl3GpioGsi {0xFFFFFFFFu}, sl3GpioPin {0};
+	uint32_t sl3GpioRteAtHalt {0}, sl3GpioRteAtActive {0};
+	uint32_t sl3GpioUnmaskCount {0}, sl3SamWakeCount {0};
+	uint8_t  sl3SamTouchedMask {0};
+	bool sl3SamDiagValid {false};
+	uint32_t sl3SamPad0AtHalt {0}, sl3SamHostOwnAtHalt {0}, sl3SamIsAtHalt {0}, sl3SamIeAtHalt {0};
+	uint32_t sl3SamOwnAtHalt {0}, sl3SamLockAtHalt {0};
+	uint32_t sl3SamPad0Armed {0}, sl3SamIsArmed {0}, sl3SamIeArmed {0};
+	uint32_t sl3SamPad0AtActive {0}, sl3SamHostOwnAtActive {0}, sl3SamIsAtActive {0}, sl3SamIeAtActive {0};
+	uint32_t sl3PwrPad0AtHalt {0}, sl3PwrIsAtHalt {0}, sl3PwrIeAtHalt {0};
+	uint32_t sl3PwrPad0AtActive {0}, sl3PwrIsAtActive {0};
+	char sl3SamArmNote[64] {};
 	void sl3SetupSci();
+	void sl3SetupSamWake();
+	void sl3PublishBootPads();
 	void sl3PublishSci();
+	void sl3PublishSamWake();
+	void sl3ReportUserWake(const char *source);
 	// s0ixgpekeep=1: keep LID _PRW GPE enabled while awake
 	bool sl3GpeKeep {false};
 	IOTimerEventSource *sl3GpeKeepTimer {nullptr};
